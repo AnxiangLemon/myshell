@@ -1,0 +1,13 @@
+/target/
+/target-*/
+/dist/
+/data/
+*.pdb
+*.sqlite3
+*.sqlite3-*
+workspace.lock
+__pycache__/
+.env
+.env.*
+!.env.example
+!.env.sample

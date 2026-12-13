@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname "$0")/.."
+if grep -rnE --include='*.rs' '^[[:space:]]*mod[[:space:]]+tests[[:space:]]*\{' src build.rs; then
+    echo 'Put Rust tests in a separate file and declare mod tests under #[cfg(test)].' >&2
+    exit 1
+else
+    status=$?
+    if [[ $status != 1 ]]; then exit "$status"; fi
+fi
