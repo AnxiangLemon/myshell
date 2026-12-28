@@ -56,6 +56,7 @@ fn with_bitmap(width: i32, height: i32, test: impl FnOnce(&mut Canvas, &dyn Fn()
 fn batched_monospace_matches_individual_cells() {
     use crate::{layout::Layout, shell::Shell, workspace::Workspace};
     with_bitmap(768, 544, |c, pixels| {
+        let mut mismatches = Vec::new();
         let mut ws = Workspace::new(Shell::Cmd);
         let chars: Vec<_> = ('!'..='~')
             .map(|ch| Cell {
@@ -113,16 +114,33 @@ fn batched_monospace_matches_individual_cells() {
                         (used, pixels())
                     };
                     let (used, actual) = paint(true);
-                    // Missing fonts and non-monospace substitutions deliberately
-                    // use DirectWrite fallback. Installed faces must batch text.
+                    // An eligible face and cell size must actually use the fast path.
                     if c.ascii.get().is_some_and(Option::is_some) {
                         assert!(used > 0, "{name} at {dpi} DPI, {size}");
                     }
                     let expected = paint(false).1;
-                    assert!(actual == expected, "{name} at {dpi} DPI, {size}");
+                    if actual != expected {
+                        let mut count = 0;
+                        let mut first = None;
+                        let mut max_delta = 0;
+                        for (i, (&a, &b)) in actual.iter().zip(&expected).enumerate() {
+                            if a != b {
+                                count += 1;
+                                first.get_or_insert((i % 768, i / 768, a, b));
+                                for shift in [0, 8, 16] {
+                                    max_delta = max_delta
+                                        .max(((a >> shift) & 255_u32).abs_diff((b >> shift) & 255));
+                                }
+                            }
+                        }
+                        mismatches.push(format!(
+                            "{name} at {dpi} DPI, {size}, {cell:?}: {count} pixels, first {first:?}, max RGB delta {max_delta}"
+                        ));
+                    }
                 }
             }
         }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     });
 }
 

@@ -20,6 +20,13 @@ pub(super) struct Typeface {
 
 impl Typeface {
     fn new(c: &Canvas, cell: Pt) -> Option<Self> {
+        let size = (cell.y - 2. * c.pixel).min(c.style.1 as f32);
+        // In small cells a fractional fitted em can round differently in
+        // DrawGlyphRun and DrawTextLayout (e.g. 8 x 16 pixels at 150%).
+        // Keep those cells on the same layout path as the cursor/selection.
+        if (cell.y / c.pixel).round() <= 16. && size.fract() != 0. {
+            return None;
+        }
         let style = Font {
             size: c.style.1,
             mono: Some(c.style.0),
@@ -33,7 +40,6 @@ impl Typeface {
         let mut metrics = [DWRITE_GLYPH_METRICS::default(); 95];
         let mut index = 0;
         let mut exists = Default::default();
-        let size = (cell.y - 2. * c.pixel).min(style.size as f32);
         let mut line = [DWRITE_LINE_METRICS::default()];
         let mut layout_metrics = DWRITE_TEXT_METRICS::default();
         // SAFETY: all three glyph arrays have the same length, and every

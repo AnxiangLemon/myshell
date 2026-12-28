@@ -1399,7 +1399,9 @@ impl App {
                 return;
             }
             A::OpenDirectory => {
-                self.request_path(self.ws.current().current().shell.clone(), self.dir(), None);
+                let shell = self.ws.current().current().shell.clone();
+                let cwd = self.dir();
+                self.request_path(move || shell.explorer_directory(&cwd));
                 return;
             }
             A::OpenLink | A::CopyLink => {

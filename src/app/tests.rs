@@ -1076,9 +1076,10 @@ fn ctrl_click_build_output_resolves_exact_files_and_excludes_annotations() {
     ] {
         let at = output_point(&mut app, id, needle);
         app.mouse_move(at, ctrl);
-        assert_eq!(
-            app.navigation.hover.as_ref().unwrap().link.target.text(),
-            expected
+        let link = &app.navigation.hover.as_ref().unwrap().link;
+        assert!(
+            link.target.text() == expected || link.wrapped_path.as_deref() == Some(expected),
+            "unexpected candidates for {expected:?}: {link:?}"
         );
         click_output(&mut app, at, ctrl);
         assert_eq!(&resolved_click(&mut app), path);
@@ -1096,6 +1097,56 @@ fn ctrl_click_build_output_resolves_exact_files_and_excludes_annotations() {
     let at = fragment_point(&app, id, "Tool.zip");
     click_output(&mut app, at, ctrl);
     assert_eq!(resolved_click(&mut app), file);
+    app.shutdown();
+}
+
+#[test]
+fn ctrl_click_prefers_a_real_space_over_a_possible_wide_character_wrap() {
+    use crate::input::Mods;
+
+    let temp = tempfile::tempdir().unwrap();
+    let compact = temp.path().join("中文 build.zip");
+    let spaced = temp.path().join("中 文 build.zip");
+    std::fs::write(&compact, b"compact").unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    ws.add_tab(
+        ws.groups[0].id,
+        Shell::Cmd,
+        temp.path().to_str().unwrap().into(),
+    );
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(temp.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (820, 690, 96),
+    )
+    .unwrap();
+    let id = app.active();
+    let ctrl = Mods::mouse(8);
+    // Leave exactly one column after ".\中". ConPTY can emit the same
+    // wrapped text for both filenames, independent of the temp path length.
+    let cols = app.layout.pane(id).unwrap().size.cols as usize;
+    let prefix = "x".repeat(cols - 6);
+    for (i, name, expected) in [(0, "中文", &compact), (1, "中 文", &spaced)] {
+        if i == 1 {
+            std::fs::write(&spaced, b"spaced").unwrap();
+        }
+        let ready = format!("WRAP_READY_{i}");
+        app.sessions[&id].type_input(format!(
+            "\r@echo {prefix} .\\{name} build.zip (2 MB)\rrem {ready}"
+        ));
+        output_point(&mut app, id, &ready);
+        let at = output_point(&mut app, id, "build.zip (");
+        app.mouse_move(at, ctrl);
+        let link = &app.navigation.hover.as_ref().unwrap().link;
+        if i == 1 {
+            assert_eq!(link.target.text(), r".\中 文 build.zip");
+        }
+        click_output(&mut app, at, ctrl);
+        assert_eq!(&resolved_click(&mut app), expected);
+    }
     app.shutdown();
 }
 

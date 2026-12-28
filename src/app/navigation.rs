@@ -100,7 +100,14 @@ impl App {
         match target {
             Target::Web(url) if !copy => self.open_web(url),
             Target::Path(path) if !copy => {
-                self.request_path(location.shell, location.cwd, Some(path))
+                let resolve = move |value: &str| location.shell.explorer_link(&location.cwd, value);
+                // ConPTY may have padded the last column before a wide glyph.
+                // A real space is indistinguishable. Prefer the literal name and
+                // check the alternative on the same worker, never during hover.
+                let wrapped = location.link.wrapped_path;
+                self.request_path(move || {
+                    resolve(&path).or_else(|| wrapped.as_deref().and_then(resolve))
+                });
             }
             target => {
                 let message = match target {
@@ -145,7 +152,10 @@ impl App {
         }
     }
 
-    pub(super) fn request_path(&mut self, shell: Shell, cwd: String, value: Option<String>) {
+    pub(super) fn request_path(
+        &mut self,
+        resolve: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    ) {
         if self.folder.is_some() {
             self.toast("正在定位上一个路径，请稍后再试");
             return;
@@ -159,10 +169,7 @@ impl App {
         match std::thread::Builder::new()
             .name("resolve-folder".into())
             .spawn(move || {
-                let path = match value {
-                    Some(path) => shell.explorer_link(&cwd, &path),
-                    None => shell.explorer_directory(&cwd),
-                };
+                let path = resolve();
                 // Allow the UI to start Explorer even if a previous request
                 // timed out and this worker hasn't returned from PostMessage.
                 drop(slot);

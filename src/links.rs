@@ -36,6 +36,8 @@ impl Target {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub target: Target,
+    /// Only try this alternative if the literal path could not be resolved.
+    pub(crate) wrapped_path: Option<Box<str>>,
     pub cells: Range<usize>,
     pub columns: usize,
     padding: Vec<Range<usize>>,
@@ -133,6 +135,7 @@ impl Sample {
         let viewport = |n: usize| n.saturating_add_signed(self.start);
         Link {
             target,
+            wrapped_path: None,
             cells: viewport(physical(range.start))..viewport(physical(range.end - 1) + 1),
             columns: self.columns,
             padding: self
@@ -141,6 +144,46 @@ impl Sample {
                 .map(|g| viewport(g.start)..viewport(g.end))
                 .collect(),
         }
+    }
+
+    fn text_link(&self, text: &str, positions: &[usize], target: Target) -> Link {
+        let last = positions[positions.len() - 1];
+        let width = if self.cells[last].flags.contains(Flags::WIDE_CHAR) {
+            2
+        } else {
+            1
+        };
+        let mut link = self.link(positions[0]..last + width, target);
+        // ConPTY can emit a literal blank to move a double-width glyph to the
+        // next row. It is indistinguishable from a real space in a filename.
+        // Keep the original for display and copying. Never rewrite a URI.
+        if self.cells.len() > self.columns
+            && let Target::Path(path) = &link.target
+            && path == text
+        {
+            let mut alternate = String::new();
+            let mut from = 0;
+            for (byte, _) in text.match_indices(' ') {
+                let i = positions[byte];
+                if self.cells[i].flags.contains(Flags::WRAPLINE)
+                    && self
+                        .cells
+                        .get(i + 1)
+                        .is_some_and(|next| next.flags.contains(Flags::WIDE_CHAR))
+                {
+                    if from == 0 {
+                        alternate.reserve_exact(text.len() - 1);
+                    }
+                    alternate.push_str(&text[from..byte]);
+                    from = byte + 1;
+                }
+            }
+            if from != 0 {
+                alternate.push_str(&text[from..]);
+                link.wrapped_path = Some(alternate.into_boxed_str());
+            }
+        }
+        link
     }
 
     // GNU ls colors directory names blue (often on green for /mnt paths)
@@ -185,13 +228,7 @@ impl Sample {
         {
             return None;
         }
-        let last = positions[end - 1];
-        let width = if self.cells[last].flags.contains(Flags::WIDE_CHAR) {
-            2
-        } else {
-            1
-        };
-        Some(self.link(positions[from]..last + width, Target::Path(name.into())))
+        Some(self.text_link(name, &positions[from..end], Target::Path(name.into())))
     }
 
     pub fn find(self) -> Option<Link> {
@@ -257,13 +294,6 @@ impl Sample {
             return Some(dir);
         }
         let (bytes, target) = parsed?;
-        let first = positions[bytes.start];
-        let last = positions[bytes.end - 1];
-        let width = if self.cells[last].flags.contains(Flags::WIDE_CHAR) {
-            2
-        } else {
-            1
-        };
-        Some(self.link(first..last + width, target))
+        Some(self.text_link(&text[bytes.clone()], &positions[bytes], target))
     }
 }

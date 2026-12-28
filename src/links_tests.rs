@@ -12,6 +12,51 @@ fn assert_hit(text: &str, visible: &str, target: Target) {
 }
 
 #[test]
+fn conpty_padding_is_only_a_fallback_at_wide_soft_wraps() {
+    use alacritty_terminal::{Term, event::VoidListener, term::Config, vte::ansi::Processor};
+
+    let read = |text: &str, cols, col, row| {
+        let size = crate::terminal::Size {
+            cols,
+            rows: 6,
+            cell_width: 9,
+            cell_height: 20,
+        };
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, text.as_bytes());
+        Sample::read(term.grid(), col, row).unwrap().find().unwrap()
+    };
+    // ConPTY emits the same VT bytes for "中文" padded at column 20
+    // and for a real space there. Do not alter the displayed target.
+    let output = r"created C:\build\中 文\My Tool.zip (2 MB)";
+    for (col, row) in [(8, 0), (17, 0), (0, 1), (1, 1), (13, 1)] {
+        let link = read(output, 20, col, row);
+        assert_eq!(link.target.text(), r"C:\build\中 文\My Tool.zip");
+        assert_eq!(
+            link.wrapped_path.as_deref(),
+            Some(r"C:\build\中文\My Tool.zip")
+        );
+        assert_eq!(link.cells, 8..34);
+    }
+    // An unpadded space before a wide glyph, and a wrap before a narrow
+    // glyph, must never lead to a second filesystem lookup.
+    assert!(read(output, 24, 8, 0).wrapped_path.is_none());
+    assert!(read(output, 26, 8, 0).wrapped_path.is_none());
+    let original = read(r"created C:\build\中文\My Tool.zip (2 MB)", 20, 8, 0);
+    assert_eq!(original.target.text(), r"C:\build\中文\My Tool.zip");
+    assert!(original.wrapped_path.is_none());
+    let osc = read(
+        "\x1b]8;;file:///C:/a%20b\x1b\\created C:\\build\\中 文\x1b]8;;\x1b\\",
+        20,
+        8,
+        0,
+    );
+    assert_eq!(osc.target.text(), "C:/a b");
+    assert!(osc.wrapped_path.is_none());
+}
+
+#[test]
 fn address_box_with_cjk_and_punctuation() {
     for url in ["http://127.0.0.1:8090/", "http://192.168.3.30:8090/"] {
         for line in [
