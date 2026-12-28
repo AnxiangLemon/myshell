@@ -27,17 +27,13 @@ fn pixel(x: f32, y: f32) -> [u8; 4] {
     } else {
         mark::SURFACE
     };
-    let [b, g, r, _] = color.to_le_bytes();
-    [b, g, r, 255]
+    let [_, r, g, b] = color.to_be_bytes();
+    [r, g, b, 255]
 }
 
 fn bitmap(n: u32) -> Vec<u8> {
-    let mut data = Vec::new();
-    let mask_stride = n.div_ceil(32) * 4;
-    for v in [40, n, 2 * n, 0x00200001, 0, n * n * 4, 0, 0, 0, 0] {
-        data.extend(v.to_le_bytes());
-    }
-    for y in (0..n).rev() {
+    let mut pixels = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
         for x in 0..n {
             let mut sum = [0u32; 4];
             for i in 0..4 {
@@ -52,19 +48,19 @@ fn bitmap(n: u32) -> Vec<u8> {
             // ICO stores straight alpha. Transparent samples should not
             // darken the antialiased edge against a light Windows desktop.
             let samples = (sum[3] / 255).max(1);
-            data.extend(sum[..3].iter().map(|v| (v / samples) as u8));
-            data.push((sum[3] / 16) as u8);
+            pixels.extend(sum[..3].iter().map(|v| (v / samples) as u8));
+            pixels.push((sum[3] / 16) as u8);
         }
     }
-    let mask = data.len();
-    data.resize(mask + (n * mask_stride) as usize, 0);
-    for y in 0..n {
-        for x in 0..n {
-            if data[40 + ((y * n + x) * 4 + 3) as usize] == 0 {
-                data[mask + (y * mask_stride + x / 8) as usize] |= 0x80 >> (x % 8);
-            }
-        }
-    }
+    // Windows decodes PNG icon resources natively. Keep all nine DPI sizes
+    // without embedding uncompressed pixel arrays or a runtime image codec.
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, n, n);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    writer.finish().unwrap();
     data
 }
 

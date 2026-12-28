@@ -31,7 +31,7 @@ use crate::pty::wide;
 use crate::shell::Shell;
 use crate::storage::Store;
 use crate::terminal::{WM_OUTPUT, WM_TASKS};
-use crate::workspace::Window;
+use crate::workspace::{Window, Workspace};
 
 thread_local! {
     static CLIENT: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -449,8 +449,6 @@ pub fn run(root: PathBuf) -> Result<()> {
     // SAFETY: initialization and the complete window lifetime stay on this thread.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let _com = Com;
         let mut hasher = DefaultHasher::new();
         root.to_string_lossy().to_lowercase().hash(&mut hasher);
         let class = wide(format!("myshell_{:016x}", hasher.finish()));
@@ -463,20 +461,30 @@ pub fn run(root: PathBuf) -> Result<()> {
             return Ok(());
         }
         // PATH may include a disconnected share. Discover profiles alongside
-        // opening SQLite and bound the remaining wait before the first window.
+        // COM and SQLite setup. Activating an existing window needs none of it.
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
             .name("shell-profiles".into())
             .spawn(move || {
                 let _ = tx.send(Shell::installed());
             });
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let _com = Com;
         let mut store = Store::open(root.clone())
             .with_context(|| format!("无法打开目录 {}", root.display()))?;
-        let (profiles, pending) = match rx.recv_timeout(std::time::Duration::from_millis(150)) {
+        let saved = store.restore()?;
+        // Saved panes already name their shells. Only first-run tab creation
+        // needs the scan; a late result is picked up when opening the menu.
+        let wait = if saved.is_some() {
+            std::time::Duration::ZERO
+        } else {
+            std::time::Duration::from_millis(150)
+        };
+        let (profiles, pending) = match rx.recv_timeout(wait) {
             Ok(profiles) => (profiles, None),
             Err(_) => (vec![Shell::PowerShell51, Shell::Cmd], Some(rx)),
         };
-        let (ws, notice) = store.load(&profiles)?;
+        let (ws, notice) = saved.unwrap_or_else(|| (Workspace::from_profiles(&profiles), None));
         let (x, y, width, height) = position(ws.window);
         let maximized = ws.window.is_some_and(|w| w.maximized);
         let module = GetModuleHandleW(null());
@@ -553,7 +561,11 @@ pub fn run(root: PathBuf) -> Result<()> {
             }
             if msg.hwnd == hwnd
                 && matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
-                && with_app(|app| app.key(msg.wParam as u16, Mods::current())).unwrap_or(false)
+                && with_app(|app| {
+                    let repeat = msg.lParam & (1 << 30) != 0;
+                    app.key_down(msg.wParam as u16, Mods::current(), repeat)
+                })
+                .unwrap_or(false)
             {
                 continue;
             }

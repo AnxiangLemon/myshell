@@ -1,6 +1,6 @@
 //! All Direct2D and DirectWrite resources live on the window thread. A device
 //! reset discards the target, never the workspace, scrollback, or child processes.
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -16,6 +16,8 @@ use crate::layout::{Pt, Rect, pt, rect};
 use crate::pty::wide;
 use crate::theme::{Color, rgb};
 use crate::workspace::{FONTS, Id};
+
+mod ascii;
 
 #[cfg(test)]
 #[path = "canvas_tests.rs"]
@@ -41,7 +43,7 @@ fn bounds(r: Rect) -> D2D_RECT_F {
 }
 
 fn point(p: Pt) -> Vector2 {
-    Vector2 { X: p.x, Y: p.y }
+    Vector2::new(p.x, p.y)
 }
 
 #[derive(PartialEq, Eq, Hash, Clone, Copy, Default)]
@@ -59,6 +61,22 @@ struct Font {
     italic: bool,
     mono: Option<usize>,
     align: Align,
+}
+
+struct Label {
+    text: Box<str>,
+    style: Font,
+    size: Pt,
+    layout: IDWriteTextLayout,
+}
+
+/// The sidebar, title and working directory usually repeat in the same
+/// order. Match by slot and all layout inputs, dropping hidden labels at
+/// the end of the frame instead of accumulating every path ever displayed.
+#[derive(Default)]
+struct LabelCache {
+    labels: Vec<Label>,
+    used: usize,
 }
 
 #[derive(Clone, Copy, Hash, Eq, PartialEq)]
@@ -83,7 +101,7 @@ struct GlyphCache {
     ascii: Vec<Option<IDWriteTextLayout>>,
     layouts: HashMap<Glyph, (IDWriteTextLayout, u64)>,
     frame: u64,
-    missed: bool,
+    used: usize,
 }
 
 impl GlyphCache {
@@ -91,7 +109,9 @@ impl GlyphCache {
     const LIMIT: usize = 4096;
 
     fn begin(&mut self) {
-        if self.missed && self.layouts.len() > Self::WARM {
+        // A sparse prompt can hit exclusively cached glyphs after a dense
+        // page. Trim stale entries even then, but skip scans of a hot page.
+        if self.layouts.len() > Self::WARM && self.used < self.layouts.len() {
             let mut excess = self.layouts.len() - Self::WARM;
             self.layouts.retain(|key, (_, seen)| {
                 if excess == 0
@@ -105,7 +125,7 @@ impl GlyphCache {
             });
         }
         self.frame = self.frame.wrapping_add(1);
-        self.missed = false;
+        self.used = 0;
     }
 
     fn lookup(&mut self, key: &Glyph) -> Option<&IDWriteTextLayout> {
@@ -113,17 +133,20 @@ impl GlyphCache {
             return self.ascii.get(key.c as usize)?.as_ref();
         }
         let (layout, seen) = self.layouts.get_mut(key)?;
-        *seen = self.frame;
+        if *seen != self.frame {
+            *seen = self.frame;
+            self.used += 1;
+        }
         Some(layout)
     }
 
     fn insert(&mut self, key: Glyph, layout: IDWriteTextLayout) {
-        self.missed = true;
         if key.plain_ascii() {
             self.ascii.resize_with(128, || None);
             self.ascii[key.c as usize] = Some(layout);
         } else if self.layouts.len() < Self::LIMIT {
             self.layouts.insert(key, (layout, self.frame));
+            self.used += 1;
         }
     }
 }
@@ -139,7 +162,9 @@ pub struct Canvas {
     brush: ID2D1SolidColorBrush,
     brush_color: std::cell::Cell<(Color, f32)>,
     formats: RefCell<HashMap<Font, IDWriteTextFormat>>,
+    labels: RefCell<LabelCache>,
     glyphs: RefCell<GlyphCache>,
+    ascii: OnceCell<Option<ascii::Typeface>>,
     pub panes: Option<RefCell<HashMap<Id, crate::grid_view::PaneImage>>>,
     style: (usize, u16, f32),
     pub pixel: f32,
@@ -147,14 +172,21 @@ pub struct Canvas {
 }
 
 impl Canvas {
-    pub fn new(hwnd: isize, width: u32, height: u32, dpi: u32) -> Result<Self> {
+    pub fn software_forced() -> bool {
+        static FORCED: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var_os("MYSHELL_SOFTWARE").is_some());
+        *FORCED
+    }
+
+    pub fn new(hwnd: isize, pixels: (u32, u32, u32), software: bool) -> Result<Self> {
+        let (width, height, dpi) = pixels;
         // SAFETY: Win32 owns the HWND for the lifetime of the target. The factories,
         // brushes and text formats are reference-counted COM objects on this thread.
         unsafe {
             let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = factory.CreateHwndRenderTarget(
                 &D2D1_RENDER_TARGET_PROPERTIES {
-                    r#type: if std::env::var_os("MYSHELL_SOFTWARE").is_some() {
+                    r#type: if software || Self::software_forced() {
                         D2D1_RENDER_TARGET_TYPE_SOFTWARE
                     } else {
                         D2D1_RENDER_TARGET_TYPE_DEFAULT
@@ -220,7 +252,9 @@ impl Canvas {
                 brush,
                 brush_color: std::cell::Cell::new((0, 1.)),
                 formats: RefCell::default(),
+                labels: RefCell::default(),
                 glyphs: RefCell::default(),
+                ascii: OnceCell::new(),
                 panes: cache.then(RefCell::default),
                 style: (0, 0, 0.),
                 pixel: 96. / dpi as f32,
@@ -231,8 +265,10 @@ impl Canvas {
 
     pub fn resize(&mut self, width: u32, height: u32, dpi: u32) -> Result<()> {
         self.panes = Self::can_cache(width, height).then(RefCell::default);
+        *self.labels.get_mut() = LabelCache::default();
         if width == 1 && height == 1 {
             *self.glyphs.get_mut() = GlyphCache::default();
+            self.ascii.take();
         }
         self.pixel = 96. / dpi as f32;
         unsafe {
@@ -250,6 +286,7 @@ impl Canvas {
         if self.style != (font, size, self.pixel) {
             self.style = (font, size, self.pixel);
             *self.glyphs.get_mut() = GlyphCache::default();
+            self.ascii.take();
             if let Some(panes) = &mut self.panes {
                 panes.get_mut().clear();
             }
@@ -263,6 +300,7 @@ impl Canvas {
     }
 
     pub fn begin(&self, background: Color) {
+        self.labels.borrow_mut().used = 0;
         self.glyphs.borrow_mut().begin();
         unsafe {
             self.d2d.BeginDraw();
@@ -271,7 +309,10 @@ impl Canvas {
     }
 
     pub fn end(&self) -> Result<()> {
-        unsafe { self.d2d.EndDraw(None, None) }
+        let result = unsafe { self.d2d.EndDraw(None, None) };
+        let LabelCache { labels, used } = &mut *self.labels.borrow_mut();
+        labels.truncate(*used);
+        result
     }
 
     /// Copy before painting the scrollbar, tabs or overlays. CopyFromRenderTarget
@@ -490,14 +531,46 @@ impl Canvas {
         Ok(format)
     }
 
-    fn measure_style(&self, value: &str, style: Font) -> f32 {
-        let Ok(format) = self.format(style) else {
-            return 0.;
-        };
+    fn text_layout(&self, value: &str, style: Font, size: Pt) -> Result<IDWriteTextLayout> {
+        let mut cache = self.labels.borrow_mut();
+        let slot = cache.used;
+        let keep = slot < 64 && value.len() <= 512;
+        if keep {
+            cache.used += 1;
+            if let Some(old) = cache.labels.get(slot)
+                && old.style == style
+                && old.size == size
+                && &*old.text == value
+            {
+                return Ok(old.layout.clone());
+            }
+        }
+        let format = self.format(style)?;
         let chars: Vec<_> = value.encode_utf16().collect();
+        let layout = unsafe {
+            self.text
+                .CreateTextLayout(&chars, &format, size.x, size.y)?
+        };
+        if keep {
+            let entry = Label {
+                text: value.into(),
+                style,
+                size,
+                layout: layout.clone(),
+            };
+            if let Some(old) = cache.labels.get_mut(slot) {
+                *old = entry;
+            } else {
+                cache.labels.push(entry);
+            }
+        }
+        Ok(layout)
+    }
+
+    fn measure_style(&self, value: &str, style: Font) -> f32 {
         let mut metrics = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            if let Ok(layout) = self.text.CreateTextLayout(&chars, &format, 32768., 200.) {
+        if let Ok(layout) = self.text_layout(value, style, pt(32768., 200.)) {
+            unsafe {
                 let _ = layout.GetMetrics(&mut metrics);
             }
         }
@@ -514,20 +587,50 @@ impl Canvas {
         )
     }
 
+    /// Hit-test the complete shaped line once. DirectWrite reports cluster
+    /// boundaries in UTF-16 units, while the editor stores UTF-8 byte offsets.
+    pub fn text_position(&self, value: &str, size: u16, x: f32) -> Result<usize> {
+        if value.is_empty() {
+            return Ok(0);
+        }
+        let layout = self.text_layout(
+            value,
+            Font {
+                size,
+                ..Font::default()
+            },
+            pt(32768., 200.),
+        )?;
+        let mut hit = DWRITE_HIT_TEST_METRICS::default();
+        let mut trailing = Default::default();
+        let mut inside = Default::default();
+        unsafe {
+            layout.HitTestPoint(x, 100., &mut trailing, &mut inside, &mut hit)?;
+        }
+        let offset = hit.textPosition + if trailing.as_bool() { hit.length } else { 0 };
+        let mut units = 0;
+        for (i, ch) in value.char_indices() {
+            if units >= offset {
+                return Ok(i);
+            }
+            units += ch.len_utf16() as u32;
+        }
+        Ok(value.len())
+    }
+
     fn label(&self, r: Rect, s: &str, tint: Color, style: Font) {
         if r.w <= 0. || r.h <= 0. || s.is_empty() {
             return;
         }
-        let Ok(font) = self.format(style) else { return };
-        let chars: Vec<_> = s.encode_utf16().collect();
+        let Ok(layout) = self.text_layout(s, style, pt(r.w, r.h)) else {
+            return;
+        };
         unsafe {
-            self.d2d.DrawText(
-                &chars,
-                &font,
-                &bounds(r),
+            self.d2d.DrawTextLayout(
+                point(pt(r.x, r.y)),
+                &layout,
                 self.ink(tint, 1.),
                 D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                DWRITE_MEASURING_MODE_NATURAL,
             );
         }
     }

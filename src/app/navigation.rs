@@ -77,32 +77,38 @@ impl App {
         }
     }
 
+    pub(super) fn open_web(&mut self, url: String) {
+        // Let the window procedure call ShellExecute outside the UI borrow.
+        self.web_target = Some(url);
+        if unsafe { PostMessageW(self.hwnd as _, platform::WM_WEB, 0, 0) } == 0 {
+            self.web_target = None;
+            self.toast("暂时无法打开浏览器");
+        }
+    }
+
+    pub(super) fn copy_text(&mut self, text: &str, message: &str) {
+        self.toast(if platform::copy(self.hwnd, text) {
+            message
+        } else {
+            "无法写入剪贴板"
+        });
+    }
+
     pub(super) fn follow(&mut self, location: Located, copy: bool) {
         let target = location.link.target;
         self.tooltip = false;
         match target {
-            Target::Web(url) if !copy => {
-                // Let the window procedure call ShellExecute outside the UI borrow.
-                self.web_target = Some(url);
-                if unsafe { PostMessageW(self.hwnd as _, platform::WM_WEB, 0, 0) } == 0 {
-                    self.web_target = None;
-                    self.toast("暂时无法打开浏览器");
-                }
-            }
+            Target::Web(url) if !copy => self.open_web(url),
             Target::Path(path) if !copy => {
                 self.request_path(location.shell, location.cwd, Some(path))
             }
             target => {
-                let ok = platform::copy(self.hwnd, target.text());
-                self.toast(if !ok {
-                    "无法写入剪贴板"
-                } else {
-                    match target {
-                        Target::Web(_) => "已复制链接",
-                        Target::Socket(_) => "已复制 WebSocket 地址",
-                        Target::Path(_) => "已复制路径",
-                    }
-                });
+                let message = match target {
+                    Target::Web(_) => "已复制链接",
+                    Target::Socket(_) => "已复制 WebSocket 地址",
+                    Target::Path(_) => "已复制路径",
+                };
+                self.copy_text(target.text(), message);
             }
         }
     }

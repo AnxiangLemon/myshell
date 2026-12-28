@@ -6,7 +6,9 @@ MyShell 是一款面向 Windows 的便携终端。你可以按项目给标签分
 
 ## 快速开始
 
-**使用便携包**时，完整解压与设备架构匹配的 ZIP，运行 `myshell.exe`。升级前先关闭 MyShell，替换程序和许可文件，保留原有的 `data` 目录。
+**使用便携包**时，下载 [Windows x64 便携包](https://github.com/AnxiangLemon/myshell/releases/latest/download/myshell-x64.zip) 或在 [Releases](https://github.com/AnxiangLemon/myshell/releases) 查看版本说明。完整解压 ZIP 后运行 `myshell.exe`。升级前先关闭 MyShell，替换程序和许可文件，保留原有的 `data` 目录。
+
+**查看版本**时，按 `Ctrl+,` 打开设置，选择「关于」。点击「复制版本信息」只会复制程序名、版本号、系统架构和绘制方式，不包含本地路径、标签名或终端内容。页面本身无需联网。左键点击链接会在默认浏览器中打开[公开仓库](https://github.com/AnxiangLemon/myshell)、使用指南、问题反馈或开源许可，右键可以复制地址。
 
 **从源码运行**时，先准备好[构建环境](#构建与验证)，然后在 PowerShell 中执行以下命令。
 
@@ -16,7 +18,7 @@ cd myshell
 cargo run --locked --release
 ```
 
-MyShell 会检测本机已安装的 Windows PowerShell 5.1、PowerShell 7、CMD、Git Bash 和 WSL 发行版。首次启动时如果检测较慢，会先列出 Windows PowerShell 和 CMD。检测完成后，重新打开「选择 Shell」即可看到其他选项。
+MyShell 会检测本机已安装的 Windows PowerShell 5.1、PowerShell 7、CMD、Git Bash 和 WSL 发行版。恢复工作区时会直接启动当前标签，其他 Shell 在后台检测。首次启动时如果检测较慢，会先列出 Windows PowerShell 和 CMD。检测完成后，重新打开「选择 Shell」即可看到其他选项。
 
 ## 管理工作区
 
@@ -46,14 +48,19 @@ MyShell 会检测本机已安装的 Windows PowerShell 5.1、PowerShell 7、CMD�
 - `Ctrl+右键` 直接复制目标。没有选区时，右键目标也可以从菜单选择打开或复制。若程序接管了鼠标，例如启用了鼠标模式的 Vim，可加按 `Shift`。
 - 终端程序提供 OSC 8 超链接时，底栏显示链接的真实目标。仅 HTTP 和 HTTPS 会交给浏览器，支持的本地文件路径由资源管理器定位。
 
+构建日志里的 `D:\My Build\app.zip (2.8 MiB)` 只会选中 `app.zip`，`src/main.rs:12:3` 和 `src/main.rs(12, 3)` 会定位到源文件。长路径在底栏优先显示文件名。若文件名本身带有类似大小的文字，输出时用引号标出完整路径，例如 `"D:\out\备份 (2 MB)"`。
+
 ## 滚动历史与内存
 
-按 `Ctrl+,` 打开「终端与工作区」，可按使用习惯调整历史保留量。
+按 `Ctrl+,` 打开「终端与工作区」，可以调整历史保留量和界面绘制方式。
 
 | 选项 | 默认值 | 可选范围 |
 | --- | --- | --- |
 | 每个分屏的滚动历史 | 5000 行 | 500、1000、2500、5000、10000、20000 行 |
 | 后台历史总预算 | 关闭 | 关闭、32、64、128、256、512 MiB |
+| 界面绘制 | 软件绘制 | 自动、软件绘制 |
+
+新工作区和未设置过绘制方式的旧工作区默认使用「软件绘制」，以减少内存占用。频繁滚动或输出大量日志时，软件绘制可能消耗更多 CPU，可以切换到「自动」让系统选择绘制方式。切换立即生效，不会重启正在运行的任务。启动时如果设置了环境变量 `MYSHELL_SOFTWARE`，本次运行将强制使用软件绘制，保留已保存的选择。
 
 如果经常同时运行多个输出大量日志的任务，可以开启后台历史总预算。已启动且当前不可见的分屏平分这笔预算。MyShell 根据各分屏的列数和单元格大小估算可保留的行数。实际进程内存还包括预留容量、扩展字符、可见区和绘制缓存，子进程内存另计。
 
@@ -80,6 +87,8 @@ MyShell 会检测本机已安装的 Windows PowerShell 5.1、PowerShell 7、CMD�
 ### 工作区数据
 
 便携版默认使用程序旁的 `data\state\workspace.sqlite3`，保留最近四次快照。首次使用时若程序目录不可写且没有已有工作区，会改用 `%LOCALAPPDATA%\myshell`。可在「设置 → 终端与工作区 → 打开数据目录」确认实际位置。
+
+连续修改会合并到后台保存。数据库被占用时，MyShell 会自动重试并保留最新修改，持续占用时会提示一次。正常退出前会再保存一次，此时如果数据库仍被占用，窗口可能需要等待约 5 秒。
 
 需要把不同项目的配置完全分开时，可为每个实例指定独立的数据目录。同一目录只允许一个写入实例。
 
@@ -109,6 +118,9 @@ MyShell 会检测本机已安装的 Windows PowerShell 5.1、PowerShell 7、CMD�
 | 切换侧栏 / 重命名 | `Ctrl+B` / `F2` |
 | 调整字号 / 还原 | `Ctrl+滚轮` 或 `Ctrl++`、`Ctrl+-` / `Ctrl+0` |
 | 设置 / 快捷键 | `Ctrl+,` / `F1` |
+| 在设置中切换页面 | `←` / `→` 或 `Ctrl+Shift+Tab` / `Ctrl+Tab` |
+| 在「关于」中选择和执行操作 | `Tab` / `Shift+Tab` 或 `↓` / `↑` 选择，`Enter` 或空格确认 |
+| 在「关于」中复制信息 | `Ctrl+C` 复制选中的链接，未选中链接时复制版本信息 |
 
 有选区时 `Ctrl+C` 复制，无选区时向 Shell 发送中断。普通终端也支持 `Ctrl+V`。当前程序未启用括号粘贴模式（Bracketed Paste）时，粘贴含换行符的文本会先请求确认。每个分屏的待写输入队列预算为 25 MiB，包含消息开销。队列积压时，如果一次粘贴无法完整入队，MyShell 会拒绝整次粘贴并提示稍后重试。
 
@@ -118,7 +130,9 @@ MyShell 会检测本机已安装的 Windows PowerShell 5.1、PowerShell 7、CMD�
 
 MyShell 使用 Rust 和 Win32 构建，通过 ConPTY 连接 Shell，由 Alacritty Terminal 解析输出，使用 Direct2D / DirectWrite 绘制界面，并用 SQLite 保存工作区。
 
-开发环境需要 Windows、MSVC C++ 构建工具、Windows SDK、Git for Windows 和 [Rust 1.92.0](rust-toolchain.toml)。在仓库根目录用 PowerShell 执行以下命令。
+工作区快照由 `serde_json` 编解码。为减小便携包，[构建配置](.cargo/config.toml) 关闭了内置 SQLite 中未使用的全文检索、空间索引和可加载扩展等功能。修改存储方式时，请一并核对这些选项。
+
+开发环境需要 Windows、MSVC C++ 构建工具、Windows SDK、Git for Windows 和 [Rust 1.101.0](rust-toolchain.toml)。在仓库根目录用 PowerShell 执行以下命令。
 
 ```powershell
 # 启动调试版
@@ -157,4 +171,4 @@ python script/test-windows.py --wsl
 
 应用采用 [AGPL-3.0-only](LICENSE-AGPL)。[Cargo.lock](Cargo.lock) 记录依赖版本，便携包中的 `resources\THIRD_PARTY_LICENSES.txt` 列出运行时依赖许可。
 
-反馈问题时请提供程序版本、Windows 版本、Shell 和复现步骤。安全问题请按[私下报告说明](SECURITY.md)处理。
+在 [GitHub Issues](https://github.com/AnxiangLemon/myshell/issues) 反馈问题时，请提供「关于」页中的版本信息、Windows 版本、Shell 和复现步骤。安全问题请按[私下报告说明](SECURITY.md)处理。

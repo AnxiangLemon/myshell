@@ -52,7 +52,10 @@ struct Clipboard;
 
 impl Clipboard {
     fn open(hwnd: isize) -> Option<Self> {
-        (unsafe { OpenClipboard(hwnd as _) } != 0).then_some(Self)
+        if unsafe { OpenClipboard(hwnd as _) } == 0 {
+            return None;
+        }
+        Some(Self)
     }
 }
 
@@ -64,14 +67,28 @@ impl Drop for Clipboard {
     }
 }
 
+fn clipboard_text(text: &str) -> Vec<u16> {
+    // CF_UNICODETEXT needs CRLF and a final NUL. Encode directly without
+    // making two temporary UTF-8 copies of the selection.
+    let mut data = Vec::with_capacity(text.len() + 1);
+    for unit in text.encode_utf16() {
+        if unit == 10 && data.last() != Some(&13) {
+            data.push(13);
+        }
+        data.push(unit);
+    }
+    data.push(0);
+    data
+}
+
 pub fn copy(hwnd: isize, text: &str) -> bool {
     if text.is_empty() {
         return false;
     }
+    let data = clipboard_text(text);
     let Some(_guard) = Clipboard::open(hwnd) else {
         return false;
     };
-    let data = wide(text.replace("\r\n", "\n").replace('\n', "\r\n"));
     // SAFETY: the clipboard takes ownership of this movable block only on success.
     unsafe {
         let handle = GlobalAlloc(GMEM_MOVEABLE, size_of_val(&*data));
@@ -279,3 +296,7 @@ pub unsafe fn dropped_paths(handle: HDROP) -> Vec<String> {
     }
     paths
 }
+
+#[cfg(test)]
+#[path = "platform_tests.rs"]
+mod tests;

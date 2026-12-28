@@ -10,6 +10,7 @@ use super::wrapped_columns;
 #[derive(Default)]
 pub(super) struct Search {
     query: String,
+    missing: bool,
     forward: bool,
     ignore_case: bool,
     chars: Vec<char>,
@@ -20,6 +21,20 @@ pub(super) struct Search {
 }
 
 impl Search {
+    pub(super) fn invalidate(&mut self) {
+        self.missing = false;
+    }
+
+    // A full miss covers both traversal directions and any starting
+    // position. Appending characters cannot produce a hit unless the
+    // new query switches from case folding to exact matching.
+    pub(super) fn known_miss(&self, query: &str) -> bool {
+        self.missing
+            && query
+                .strip_prefix(&self.query)
+                .is_some_and(|suffix| !self.ignore_case || !suffix.chars().any(char::is_uppercase))
+    }
+
     // Knuth-Morris-Pratt avoids rescanning long runs of the same character.
     // Precompute in traversal order and reuse the table on Find Next.
     fn prepare(&mut self, query: &str, forward: bool) {
@@ -108,6 +123,10 @@ impl Search {
         origin: Point,
         forward: bool,
     ) -> Option<Match> {
+        if self.known_miss(query) {
+            return None;
+        }
+        self.missing = false;
         self.prepare(query, forward);
         let first = grid.topmost_line().0;
         let last = grid.bottommost_line().0;
@@ -155,6 +174,7 @@ impl Search {
                 line += if forward { 1 } else { -1 };
             }
         }
+        self.missing = true;
         None
     }
 }

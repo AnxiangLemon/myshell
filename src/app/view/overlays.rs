@@ -76,8 +76,8 @@ impl View<'_> {
                 .get(&pane.id)
                 .and_then(|s| s.temporary_directory.clone())
                 .unwrap_or_else(|| pane.directory());
-            let path = tail(self.c, &directory, app.layout.width - x - 36., 13);
-            let width = self.c.measure(&path, 13).max(self.c.measure(&title, 12)) + 28.;
+            let (path, measured) = tail(self.c, &directory, app.layout.width - x - 36., 13);
+            let width = measured.max(self.c.measure(&title, 12)) + 28.;
             let y = (app.mouse.y - 29.).clamp(6., (app.layout.height - 66.).max(6.));
             let r = rect(x, y, width.min(app.layout.width - x - 8.), 58.);
             self.panel(r, 7.);
@@ -87,6 +87,7 @@ impl View<'_> {
                 .text(r.at(13., 27., r.w - 26., 23.), &path, 13, self.p.fg);
         } else if app.tooltip
             && let Some(hint) = app.hover.hint()
+            && self.scene.hit(app.mouse) == app.hover
         {
             let w = self.c.measure(hint, 12) + 22.;
             let x = app.mouse.x.min(app.layout.width - w - 6.).max(6.);
@@ -406,7 +407,7 @@ impl View<'_> {
             c.text(detail.at(0., 0., label + 1., detail.h), &shell, 12, muted);
             c.dot(pt(detail.x + label + 8., detail.mid().y), 1.2, muted);
             let path = detail.at(label + 16., 0., width - label - 16., detail.h);
-            c.text(path, &tail(c, &task.directory, path.w, 12), 12, muted);
+            c.text(path, &tail(c, &task.directory, path.w, 12).0, 12, muted);
             c.center(row.at(row.w - 61., 0., 34., row.h), "跳转", 13, accent);
             c.icon(row.at(row.w - 29., 0., 18., row.h), I::Next, 13., accent);
         }
@@ -492,7 +493,11 @@ impl View<'_> {
         let text = &e.text;
         let value = &text.value;
         let before = c.measure(&value[..text.caret], 14);
-        let anchor = c.measure(&value[..text.anchor], 14);
+        let anchor = if text.anchor == text.caret {
+            before
+        } else {
+            c.measure(&value[..text.anchor], 14)
+        };
         let scroll = (before - r.w + 4.).max(0.);
         let x = r.x - scroll;
         c.clip(r);

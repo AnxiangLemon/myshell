@@ -267,6 +267,190 @@ fn compact_palette_picker_previews_cancel_scroll_and_ansi_edits() {
 }
 
 #[test]
+fn about_page_opens_project_links_without_touching_the_workspace() {
+    use crate::about::ProjectLink;
+    use crate::input::Mods;
+
+    let dir = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        Workspace::new(Shell::Cmd),
+        vec![Shell::Cmd],
+        (680, 516, 96),
+    )
+    .unwrap();
+    app.save().unwrap();
+    let original = app.ws.clone();
+    let plain = Mods::default();
+    for (w, h, dpi) in [(680, 516, 96), (1440, 930, 144)] {
+        app.resize(w, h, dpi, false);
+        app.act(Action::Settings);
+        app.paint();
+        let tab = app.scene.locate(Action::Page(Page::About)).unwrap();
+        assert_eq!(app.hit(tab.mid()), Action::Page(Page::About));
+        click_output(&mut app, tab.mid(), plain);
+        assert_eq!(app.page, Page::About);
+        assert!(app.web_target.is_none());
+
+        let screen = app.layout.screen();
+        let copy = app.scene.locate(Action::CopyVersion).unwrap();
+        assert_eq!(copy.intersect(screen), copy);
+        assert_eq!(app.hit(copy.mid()), Action::CopyVersion);
+        for (link, suffix) in [
+            (ProjectLink::Repository, ""),
+            (ProjectLink::Guide, "/blob/main/README.md"),
+            (ProjectLink::Issues, "/issues"),
+            (ProjectLink::License, "/blob/main/LICENSE-AGPL"),
+        ] {
+            let action = Action::Project(link);
+            let row = app.scene.locate(action).unwrap();
+            assert_eq!(row.intersect(screen), row);
+            assert_eq!(app.hit(row.mid()), action);
+            click_output(&mut app, row.mid(), plain);
+            // The hidden STATIC window never dispatches the queued browser request.
+            let url = app.web_target.take().unwrap();
+            assert_eq!(url, format!("{}{suffix}", env!("CARGO_PKG_REPOSITORY")));
+            assert!(crate::links::is_web(&url));
+            assert!(app.settings && app.page == Page::About);
+        }
+        app.dismiss();
+    }
+    assert_eq!(app.ws, original);
+    assert_eq!(app.store.poll_after_ms(), None);
+    app.shutdown();
+}
+
+#[test]
+fn about_keyboard_navigation_stays_in_the_topmost_layer() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_ESCAPE, VK_F1, VK_RETURN, VK_SPACE, VK_TAB, VK_UP,
+    };
+
+    use crate::about::ProjectLink;
+    use crate::input::Mods;
+
+    let dir = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    ws.add_tab(ws.groups[0].id, Shell::Cmd, String::new());
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    let active = app.ws.active;
+    let id = app.active();
+    // Leave a command half typed. Losing the shell or leaking Enter into it
+    // prevents the final echo from producing the expected expanded line.
+    app.sessions[&id].type_input("@set MYSHELL_ABOUT=alive\r@echo %MYSHELL_ABOUT%");
+    output_point(&mut app, id, "%MYSHELL_ABOUT%");
+    let plain = Mods::default();
+    let ctrl = Mods {
+        ctrl: true,
+        ..plain
+    };
+    let reverse = Mods {
+        shift: true,
+        ..ctrl
+    };
+    app.act(Action::Settings);
+    assert!(app.key(VK_TAB, reverse));
+    assert_eq!(app.page, Page::About);
+    assert!(app.key(VK_TAB, plain));
+    assert_eq!(app.about_focus, Some(Action::CopyVersion));
+    assert!(app.key(VK_TAB, plain));
+    assert_eq!(
+        app.about_focus,
+        Some(Action::Project(ProjectLink::Repository))
+    );
+    for key in [VK_RETURN, VK_SPACE] {
+        assert!(app.key_down(key, plain, false));
+        assert_eq!(
+            app.web_target.take().as_deref(),
+            Some(env!("CARGO_PKG_REPOSITORY"))
+        );
+        assert!(app.key_down(key, plain, true));
+        assert!(app.web_target.is_none());
+    }
+
+    assert!(app.key(VK_F1, plain));
+    assert!(app.key(VK_TAB, ctrl));
+    assert!(app.help && app.page == Page::About);
+    assert!(app.key_down(VK_ESCAPE, plain, false));
+    assert!(app.key_down(VK_ESCAPE, plain, true));
+    assert!(app.settings && !app.help);
+    assert!(app.key(VK_TAB, ctrl));
+    assert_eq!(app.page, Page::Appearance);
+    assert_eq!(app.about_focus, None);
+    assert!(app.key(VK_TAB, reverse));
+    assert!(app.key(VK_UP, plain));
+    assert_eq!(app.about_focus, Some(Action::Dismiss));
+    assert!(app.key_down(VK_RETURN, plain, false));
+    assert!(app.key_down(VK_RETURN, plain, true));
+    assert!(!app.settings);
+    assert_eq!(app.ws.active, active);
+    assert_eq!(app.sessions.len(), 1);
+    // A new physical press and regular terminal auto-repeat still work.
+    assert!(!app.key_down(VK_SPACE, plain, false));
+    assert!(!app.key_down(VK_SPACE, plain, true));
+    app.sessions[&id].type_input(" echo OK");
+    assert!(app.key_down(VK_RETURN, plain, false));
+    output_point(&mut app, id, "alive echo OK");
+    app.shutdown();
+}
+
+#[test]
+fn tab_shortcuts_wrap_across_empty_and_collapsed_groups_after_settings() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+
+    use crate::input::Mods;
+
+    let dir = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    let first = ws.active;
+    let second = ws.add_tab(ws.groups[0].id, Shell::Cmd, String::new());
+    ws.add_group("空组".into());
+    let last_group = ws.add_group("其他".into());
+    let last = ws.add_tab(last_group, Shell::Cmd, String::new());
+    ws.groups[0].collapsed = true;
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    app.act(Action::Page(Page::About));
+    assert!(app.key_down(VK_TAB, ctrl, false));
+    assert_eq!(app.ws.active, last);
+    app.dismiss();
+    for (shift, expected) in [
+        (false, first),
+        (true, last),
+        (true, second),
+        (true, first),
+        (false, second),
+        (false, last),
+    ] {
+        assert!(app.key_down(VK_TAB, Mods { shift, ..ctrl }, false));
+        assert_eq!(app.ws.active, expected);
+    }
+    assert!(!app.ws.groups[0].collapsed);
+    app.shutdown();
+}
+
+#[test]
 fn minimal_header_preserves_shortcuts_and_collapsed_sidebar() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         VK_B, VK_D, VK_E, VK_ESCAPE, VK_F, VK_P, VK_RETURN,
@@ -556,6 +740,9 @@ fn history_settings_survive_restart_without_starting_hidden_tabs() {
         (680, 516, 96),
     )
     .unwrap();
+    let id = app.active();
+    app.sessions[&id].type_input("set MYSHELL_TEST=render\rrem READY");
+    output_point(&mut app, id, "rem READY");
     app.act(Action::Page(Page::Terminal));
     for (list, choice) in [
         (List::History, Action::History(1000)),
@@ -567,13 +754,29 @@ fn history_settings_survive_restart_without_starting_hidden_tabs() {
         let r = app.scene.locate(choice).unwrap();
         click_output(&mut app, r.mid(), crate::input::Mods::default());
     }
+    assert!(app.ws.settings.software_rendering);
+    if Canvas::software_forced() {
+        assert!(app.scene.locate(Action::SoftwareRendering(false)).is_none());
+    } else {
+        for software in [false, true, false] {
+            let r = app
+                .scene
+                .locate(Action::SoftwareRendering(software))
+                .unwrap();
+            click_output(&mut app, r.mid(), crate::input::Mods::default());
+            assert_eq!(app.ws.settings.software_rendering, software);
+        }
+    }
+    app.sessions[&id].type_input("\r@echo ALIVE-%MYSHELL_TEST%\r");
+    output_point(&mut app, id, "ALIVE-render");
     assert_eq!(app.sessions.len(), 1);
     app.save().unwrap();
     app.shutdown();
     let mut store = Store::open(dir.path().into()).unwrap();
-    let (ws, _) = store.load(&[Shell::Cmd]).unwrap();
+    let (ws, _) = store.restore().unwrap().unwrap();
     assert_eq!(ws.settings.history_lines, 1000);
     assert_eq!(ws.settings.background_mib, 32);
+    assert_eq!(ws.settings.software_rendering, Canvas::software_forced());
 }
 
 #[test]
@@ -659,28 +862,19 @@ fn queued_cmd_builtin_cannot_skip_the_window_exit_confirmation() {
     app.shutdown();
 }
 
-/// Locate a displayed ASCII fragment using real ConPTY cells. Wide characters
-/// before it consume two cells, exactly as in the pointer hit test.
-fn output_point(app: &mut App, id: Id, needle: &str) -> Pt {
+/// Wait for real ConPTY cells without consuming any UI notifications.
+fn wait_for_fragment(session: &Session, needle: &str) -> (usize, usize) {
     use std::time::{Duration, Instant};
     let since = Instant::now();
     assert!(needle.is_ascii());
     loop {
-        app.consume_output(id);
-        let frame = app.sessions[&id].frame();
+        let frame = session.frame();
         if let Some(i) = frame
             .cells
             .windows(needle.len())
             .rposition(|slice| slice.iter().map(|c| c.c).eq(needle.chars()))
         {
-            let area = app.layout.pane(id).unwrap();
-            let i = i + 1;
-            let at = pt(
-                area.grid.x + area.cell.x * ((i % frame.cols) as f32 + 0.4),
-                area.grid.y + area.cell.y * ((i / frame.cols) as f32 + 0.5),
-            );
-            app.paint();
-            return at;
+            return (i, frame.cols);
         }
         assert!(
             since.elapsed() < Duration::from_secs(12),
@@ -688,6 +882,24 @@ fn output_point(app: &mut App, id: Id, needle: &str) -> Pt {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Wide characters before the fragment occupy two cells, as in hit testing.
+fn fragment_point(app: &App, id: Id, needle: &str) -> Pt {
+    let (i, cols) = wait_for_fragment(&app.sessions[&id], needle);
+    let area = app.layout.pane(id).unwrap();
+    let i = i + 1;
+    pt(
+        area.grid.x + area.cell.x * ((i % cols) as f32 + 0.4),
+        area.grid.y + area.cell.y * ((i / cols) as f32 + 0.5),
+    )
+}
+
+fn output_point(app: &mut App, id: Id, needle: &str) -> Pt {
+    let at = fragment_point(app, id, needle);
+    app.consume_output(id);
+    app.paint();
+    at
 }
 
 fn click_output(app: &mut App, at: Pt, mods: crate::input::Mods) {
@@ -821,6 +1033,272 @@ fn ctrl_click_relative_paths_in_a_background_split_use_its_own_directory() {
     assert_eq!(resolved_click(&mut app), folder);
     assert_eq!(app.ws.current().current().cwd, left.to_str().unwrap());
     assert!(app.web_target.is_none());
+    app.shutdown();
+}
+
+#[test]
+fn ctrl_click_build_output_resolves_exact_files_and_excludes_annotations() {
+    use crate::input::Mods;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("中文 build artifacts");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("My Tool.zip");
+    std::fs::write(&file, b"test").unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    ws.add_tab(
+        ws.groups[0].id,
+        Shell::Cmd,
+        temp.path().to_str().unwrap().into(),
+    );
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(temp.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (820, 690, 96),
+    )
+    .unwrap();
+    let id = app.active();
+    let ctrl = Mods::mouse(8);
+    let relative = r".\中文 build artifacts\My Tool.zip";
+    // The path spans multiple terminal rows. Wait for the final command to
+    // avoid sampling a partly echoed line and keep Explorer out of the test.
+    app.sessions[&id].type_input(format!(
+        "@echo created {} (2.8 MiB)\r@echo folder {} 512 KB\r@echo {relative}:12:7: warning\rrem LINKS_READY",
+        file.display(), dir.display()
+    ));
+    output_point(&mut app, id, "LINKS_READY");
+    for (needle, expected, path) in [
+        ("Tool.zip (", file.to_str().unwrap(), &file),
+        ("artifacts 512", dir.to_str().unwrap(), &dir),
+        ("Tool.zip:12", relative, &file),
+    ] {
+        let at = output_point(&mut app, id, needle);
+        app.mouse_move(at, ctrl);
+        assert_eq!(
+            app.navigation.hover.as_ref().unwrap().link.target.text(),
+            expected
+        );
+        click_output(&mut app, at, ctrl);
+        assert_eq!(&resolved_click(&mut app), path);
+    }
+    for extra in ["2.8 MiB", "512 KB", "12:7: warning"] {
+        let at = output_point(&mut app, id, extra);
+        app.mouse_move(at, ctrl);
+        assert!(app.navigation.hover.is_none(), "{extra}");
+    }
+    // With no UI pump since "cd", a click must see the new prompt and
+    // the complete name in CMD's final column (not just "Tool.zip").
+    app.sessions[&id]
+        .type_input("\rcd \"中文 build artifacts\"\rdir /-c \"My Tool.zip\"\rrem DIR_READY");
+    wait_for_fragment(&app.sessions[&id], "DIR_READY");
+    let at = fragment_point(&app, id, "Tool.zip");
+    click_output(&mut app, at, ctrl);
+    assert_eq!(resolved_click(&mut app), file);
+    app.shutdown();
+}
+
+#[test]
+fn leaving_during_selection_rearms_tracking_and_preserves_half_cell_edges() {
+    use crate::input::Mods;
+    let dir = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        Workspace::new(Shell::Cmd),
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    let id = app.active();
+    app.sessions[&id].type_input("@echo abc.txt\rrem DRAG_READY");
+    output_point(&mut app, id, "DRAG_READY");
+    let b = output_point(&mut app, id, "abc.txt");
+    let area = app.layout.pane(id).unwrap();
+    let a = pt(b.x - area.cell.x, b.y);
+    let ctrl = Mods::mouse(8);
+    let plain = Mods::default();
+    app.mouse_move(a, ctrl);
+    assert!(app.navigation.hover.is_some());
+    app.mouse_move(pt(area.grid.x - 1., a.y), ctrl);
+    assert!(app.navigation.hover.is_none());
+    app.mouse_move(a, ctrl);
+    assert!(app.navigation.hover.is_some());
+    app.mouse_down(a, 0, false, plain);
+    app.leave();
+    assert!(!app.tracking_leave);
+    app.mouse_move(b, plain);
+    assert!(app.tracking_leave);
+    assert_eq!(app.sessions[&id].selected().as_deref(), Some("a"));
+    let right = pt(b.x + area.cell.x * 0.4, b.y);
+    app.mouse_move(right, plain);
+    assert_eq!(app.sessions[&id].selected().as_deref(), Some("ab"));
+    app.mouse_up(right, 0, plain);
+    app.shutdown();
+}
+
+#[test]
+fn exit_before_the_next_paint_allows_close_or_enter_to_restart() {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+    let dir = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        Workspace::new(Shell::Cmd),
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    let id = app.active();
+    let tab = app.ws.active;
+    output_point(&mut app, id, "> ");
+    app.act(Action::New(app.group()));
+    app.sessions[&id].type_input("exit\r");
+    let since = Instant::now();
+    while !app.workers[0].is_finished() {
+        assert!(since.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.output(id);
+    assert!(!app.sessions[&id].status.ended());
+    assert!(app.confirm_close(Action::CloseTab(tab)).is_none());
+    app.act(Action::Activate(tab));
+    assert!(app.key(VK_RETURN, crate::input::Mods::default()));
+    assert!(app.confirm.is_none());
+    app.sessions[&id].type_input("@echo RESTARTED\r");
+    output_point(&mut app, id, "RESTARTED");
+    app.shutdown();
+}
+
+#[test]
+fn duplicating_a_background_tab_uses_the_last_prompt_before_repaint() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("new folder");
+    std::fs::create_dir(&target).unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    let other = ws.active;
+    let source = ws.add_tab(
+        ws.groups[0].id,
+        Shell::Cmd,
+        dir.path().to_str().unwrap().into(),
+    );
+    let id = ws.current().focus;
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    output_point(&mut app, id, "> ");
+    app.act(Action::Activate(other));
+    app.sessions[&id].type_input("cd new folder\rrem CWD_READY");
+    // Wait for the new prompt without pumping the pending WM_OUTPUT.
+    wait_for_fragment(&app.sessions[&id], "CWD_READY");
+    app.output(id);
+    assert!(!app.fast_repaint);
+    assert_ne!(
+        app.ws.tab(source).unwrap().current().cwd,
+        target.to_str().unwrap()
+    );
+    app.act(Action::Duplicate(source));
+    assert_eq!(app.dir(), target.to_str().unwrap());
+    assert!(app.sessions[&id].unread);
+    app.sessions.get_mut(&id).unwrap().unread = false;
+    app.on_timer(REPAINT);
+    assert!(!app.sessions[&id].unread, "an empty batch cannot be unread");
+    app.shutdown();
+}
+
+#[test]
+fn first_foreground_echo_after_idle_consumes_the_prompt_without_a_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("sub");
+    std::fs::create_dir(&target).unwrap();
+    let mut ws = Workspace::new(Shell::Cmd);
+    ws.add_tab(
+        ws.groups[0].id,
+        Shell::Cmd,
+        dir.path().to_str().unwrap().into(),
+    );
+    let win = Window::hidden();
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    let id = app.active();
+    output_point(&mut app, id, "> ");
+    app.sessions[&id].type_input("cd sub\rrem FIRST-ECHO");
+    wait_for_fragment(&app.sessions[&id], "FIRST-ECHO");
+    app.next_echo = None;
+    app.output(id);
+    assert_eq!(app.dir(), target.to_str().unwrap());
+    assert!(app.next_echo.unwrap() <= Instant::now());
+    assert!(app.pending_output.is_empty());
+    assert!(!app.fast_repaint);
+    // Consuming a stray notification without new PTY data does not claim
+    // the next immediate echo, even if another key was just submitted.
+    app.next_echo = None;
+    app.output(id);
+    assert!(app.next_echo.is_none());
+    app.shutdown();
+}
+
+#[test]
+fn background_output_yields_to_visible_panes_and_to_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    let first = ws.active;
+    let old = ws.current().focus;
+    let second = ws.add_tab(ws.groups[0].id, Shell::Cmd, String::new());
+    let new = ws.current().focus;
+    ws.active = first;
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(dir.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    app.act(Action::Activate(second));
+    app.output(Id::MAX);
+    assert!(app.pending_output.is_empty());
+    app.output(old);
+    assert!(!app.fast_repaint);
+    // Model a burst within one frame and an early consume (e.g. Ctrl-click).
+    app.next_echo = Some(Instant::now() + std::time::Duration::from_secs(1));
+    app.output(new);
+    assert!(app.fast_repaint);
+    app.consume_output(new);
+    app.output(new);
+    assert_eq!(app.pending_output, [old, new]);
+    app.on_timer(REPAINT);
+    assert!(!app.fast_repaint);
+    app.output(old);
+    app.act(Action::Activate(first));
+    assert!(app.fast_repaint);
+    app.on_timer(REPAINT);
+    app.minimize();
+    app.output(old);
+    assert!(!app.fast_repaint);
+    app.scene.caret = Some((pt(10., 20.), 18.));
+    app.resize(1440, 930, 144, false);
+    assert!(app.fast_repaint);
+    assert!(app.scene.caret.is_none());
+    app.on_timer(REPAINT);
+    assert!(app.pending_output.is_empty());
     app.shutdown();
 }
 
@@ -1135,16 +1613,25 @@ fn quit_checks_background_splits_and_escape_keeps_the_command_running() {
     output_point(&mut app, id, "> ");
     assert!(!app.confirm_quit());
 
-    // Only the built-in's prompt and its pending input form this full marker.
-    app.sessions[&id].type_input("set /p MYSHELL_WAIT=WAIT-\rREADY");
-    output_point(&mut app, id, "WAIT-READY");
     let other = app.ws.add_group("另一个分组".into());
     app.perform(Action::New(other));
     app.perform(Action::ToggleGroup(app.ws.group_of(tab)));
     assert!(app.ws.groups[0].collapsed);
     assert_ne!(app.ws.active, tab);
+    // Only the built-in's prompt and its pending input form this full marker.
+    // The exit list also needs the new directory before the background timer.
+    app.sessions[&id].type_input(format!(
+        "cd /d \"{}\"\rset /p MYSHELL_WAIT=WAIT-\rREADY",
+        tmp.path().display()
+    ));
+    wait_for_fragment(&app.sessions[&id], "WAIT-READY");
+    app.output(id);
     assert!(app.confirm_quit());
     let confirm = app.confirm.as_ref().unwrap();
+    assert_eq!(
+        confirm.tasks.as_ref().unwrap().rows[0].directory,
+        tmp.path().to_string_lossy()
+    );
     assert_eq!(confirm.action, Action::Quit);
     assert_eq!(confirm.button, "仍然退出");
     assert!(app.key(VK_ESCAPE, crate::input::Mods::default()));
@@ -1281,11 +1768,19 @@ fn directory_moves_with_the_footer_and_keeps_the_full_click_target() {
             assert_eq!(resolved_click(&mut app), folder);
         }
     }
-    // At full width the far right of the footer no longer shows columns × rows.
+    // The real temp path above can extend into the rightmost pixels on CI.
+    // Use a short label for the separate check that no columns × rows remain.
     app.leave();
+    let Node::Leaf(pane) = &mut app.ws.current_mut().root else {
+        panic!("expected an unsplit test tab");
+    };
+    pane.cwd = r"C:\work".into();
+    app.paint();
     let data = pixels(&app);
     let (width, height, _) = app.pixels;
     let (w, h) = (width as usize, height as usize);
+    let path = app.scene.locate(Action::OpenDirectory).unwrap();
+    assert!(path.right() * app.scale() < (w - 140) as f32);
     for y in h - (FOOTER * app.scale()) as usize + 4..h - 4 {
         let strip = &data[y * w + w - 140..y * w + w - 12];
         assert!(strip.iter().all(|&pixel| pixel == strip[0]));

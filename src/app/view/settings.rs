@@ -7,6 +7,7 @@ use crate::cell_colors::CellColors;
 use crate::theme::{Contrast, Mode, Role, contrast};
 use crate::workspace::FONTS;
 
+mod about;
 mod ansi;
 
 impl View<'_> {
@@ -21,11 +22,14 @@ impl View<'_> {
         let line = mix(p.panel, p.fg, 12);
         c.horizontal(r.x, r.y + 55., r.w, line);
         c.vertical(r.x + 83., r.y + 17., 19., line);
-        for (page, name, icon, x, width) in [
-            (Page::Appearance, "外观", I::Palette, 99., 78.),
-            (Page::Ansi, "ANSI 色板", I::Swatches, 184., 112.),
-            (Page::Terminal, "终端与工作区", I::Terminal, 303., 132.),
-        ] {
+        let mut x = 99.;
+        for page in Page::ALL {
+            let (name, icon, width) = match page {
+                Page::Appearance => ("外观", I::Palette, 78.),
+                Page::Ansi => ("ANSI 色板", I::Swatches, 112.),
+                Page::Terminal => ("终端与工作区", I::Terminal, 132.),
+                Page::About => ("关于", I::Info, 78.),
+            };
             let a = r.at(x, 7., width, 39.);
             let hover = self.hit(a, A::Page(page));
             let selected = app.page == page;
@@ -42,28 +46,38 @@ impl View<'_> {
             }
             c.icon(a.at(9., 0., 20., a.h), icon, 16., ink);
             c.strong(a.at(35., 0., a.w - 36., a.h), name, 14, ink);
+            x += width + 7.;
         }
         let content = r.at(24., 56., r.w - 48., r.h - 112.);
         match app.page {
             Page::Appearance => self.appearance(content),
             Page::Ansi => self.ansi_settings(content),
             Page::Terminal => self.terminal_options(content),
+            Page::About => self.about(content),
         }
         c.horizontal(r.x, r.bottom() - 56., r.w, line);
         let footer = r.at(24., r.h - 56., r.w - 48., 56.);
-        c.icon(
-            footer.at(0., 0., 17., 56.),
-            I::Check,
-            15.,
-            p.accent_on(p.panel),
-        );
-        c.text(footer.at(24., 0., 185., 56.), "更改自动保存", 12, p.muted);
+        let (icon, hint) = if app.page == Page::About {
+            (I::External, "左键打开链接  ·  右键复制地址")
+        } else {
+            (I::Check, "更改自动保存")
+        };
+        c.icon(footer.at(0., 0., 17., 56.), icon, 15., p.accent_on(p.panel));
+        c.text(footer.at(24., 0., footer.w - 122., 56.), hint, 12, p.muted);
         self.labeled(
             footer.at(footer.w - 82., 11., 82., 34.),
             "完成",
             A::Dismiss,
             true,
         );
+        if app.page == Page::About
+            && !app.help
+            && app.confirm.is_none()
+            && let Some(action) = app.about_focus
+            && let Some(area) = self.scene.locate(action)
+        {
+            c.outline(area.inset(-2., -2.), 8., p.accent_on(p.panel), 1.5);
+        }
     }
 
     fn caption(&self, row: Rect, title: &str, hint: &str) {
@@ -384,6 +398,7 @@ impl View<'_> {
             ("新建终端目录", "分屏优先使用当前工作目录"),
             ("滚动历史", "每个分屏的行数，调低会丢弃较早的输出"),
             ("后台历史总预算", "按单元格估算，超出时截短后台历史"),
+            ("界面绘制", "软件绘制可节省内存，频繁刷新时更占 CPU"),
             ("工作区", "重启时恢复布局，切到标签时启动 Shell"),
             ("快捷键", "查看标签管理、分屏与复制粘贴的快捷键"),
         ];
@@ -424,9 +439,9 @@ impl View<'_> {
                         p.muted,
                     );
                     let path = if s.directory.is_empty() {
-                        "用户主目录".to_owned()
+                        Cow::Borrowed("用户主目录")
                     } else {
-                        tail(c, &s.directory, folder.w - 51., 13)
+                        tail(c, &s.directory, folder.w - 51., 13).0
                     };
                     c.text(folder.at(12., 0., folder.w - 49., 34.), &path, 13, p.fg);
                     if !s.directory.is_empty() {
@@ -443,7 +458,23 @@ impl View<'_> {
                     &menu::background_label(s.background_mib),
                     A::Open(List::Background),
                 ),
-                4 => self.link(
+                4 if Canvas::software_forced() => {
+                    c.right(field, "环境变量已启用软件绘制", 13, p.muted)
+                }
+                4 => {
+                    c.rounded(field, 8., p.bg);
+                    c.outline(field, 8., p.border, c.pixel);
+                    let half = (w - 6.) / 2.;
+                    for (i, label) in ["自动", "软件绘制"].into_iter().enumerate() {
+                        self.segment(
+                            field.at(3. + i as f32 * half, 3., half, 30.),
+                            label,
+                            s.software_rendering == (i == 1),
+                            A::SoftwareRendering(i == 1),
+                        );
+                    }
+                }
+                5 => self.link(
                     field.at(w - 130., 0., 130., 36.),
                     I::Folder,
                     "打开数据目录",

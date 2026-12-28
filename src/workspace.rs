@@ -17,6 +17,34 @@ pub const MIN_FONT: u16 = 10;
 pub const MAX_FONT: u16 = 32;
 pub const FONTS: [&str; 2] = ["Cascadia Mono", "Consolas"];
 
+/// Step in visual order without collecting all items. With no current item,
+/// start at the nearest end. Otherwise wrap when stepping past the last item.
+pub(crate) fn cycle<T: Copy + Eq>(
+    mut items: impl DoubleEndedIterator<Item = T>,
+    current: Option<T>,
+    backwards: bool,
+) -> Option<T> {
+    let mut next = || {
+        if backwards {
+            items.next_back()
+        } else {
+            items.next()
+        }
+    };
+    let first = next()?;
+    let Some(current) = current else {
+        return Some(first);
+    };
+    let mut item = first;
+    while item != current {
+        let Some(other) = next() else {
+            return Some(first);
+        };
+        item = other;
+    }
+    next().or(Some(first))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workspace {
     pub settings: Settings,
@@ -51,6 +79,7 @@ pub struct Settings {
     pub history_lines: usize,
     /// Combined scrollback cell budget for hidden panes. Zero preserves history.
     pub background_mib: usize,
+    pub software_rendering: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +94,9 @@ impl Default for Settings {
             sidebar_width: 248.,
             history_lines: DEFAULT_HISTORY,
             background_mib: 0,
+            // Keep idle workspaces small even after extended redraws. Heavy
+            // output can opt into the system's accelerated renderer.
+            software_rendering: true,
         }
     }
 }
@@ -240,6 +272,17 @@ impl Tab {
 }
 
 impl Workspace {
+    pub fn from_profiles(profiles: &[Shell]) -> Self {
+        let mut ws = Self::new(profiles.first().cloned().unwrap_or_default());
+        let active = ws.active;
+        let group = ws.groups[0].id;
+        for profile in profiles.iter().skip(1) {
+            ws.add_tab(group, profile.clone(), String::new());
+        }
+        ws.active = active;
+        ws
+    }
+
     pub fn new(shell: Shell) -> Self {
         let mut state = Self {
             settings: Settings {
@@ -297,7 +340,7 @@ impl Workspace {
         id
     }
 
-    pub fn tabs(&self) -> impl Iterator<Item = &Tab> {
+    pub fn tabs(&self) -> impl DoubleEndedIterator<Item = &Tab> {
         self.groups.iter().flat_map(|g| &g.tabs)
     }
 
@@ -389,10 +432,8 @@ impl Workspace {
         }
     }
 
-    pub fn cycle(&mut self, direction: i32) {
-        let ids: Vec<_> = self.tabs().map(|t| t.id).collect();
-        let index = ids.iter().position(|&id| id == self.active).unwrap_or(0);
-        self.activate(ids[(index as i32 + direction).rem_euclid(ids.len() as i32) as usize]);
+    pub fn adjacent_tab(&self, backwards: bool) -> Option<Id> {
+        cycle(self.tabs().map(|t| t.id), Some(self.active), backwards)
     }
 
     pub fn move_tab(&mut self, tab: Id, target: Id, before: Option<Id>) {
@@ -470,8 +511,10 @@ impl Workspace {
         if group == 0 {
             return;
         }
-        if self.active == tab {
-            self.cycle(1);
+        if self.active == tab
+            && let Some(next) = self.adjacent_tab(false)
+        {
+            self.activate(next);
         }
         self.take_tab(tab);
         if self.active == tab {

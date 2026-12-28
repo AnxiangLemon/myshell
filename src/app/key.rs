@@ -2,12 +2,42 @@ use alacritty_terminal::grid::Scroll;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 
 use super::*;
+use crate::about::ProjectLink;
 use crate::input::{Mods, application_key, key_sequence};
+use crate::workspace::cycle;
 
 impl App {
+    pub fn key_down(&mut self, key: u16, mods: Mods, repeat: bool) -> bool {
+        // A dialog may disappear on the first key press. Keep its repeats
+        // from submitting a pending shell command or opening the same link twice.
+        let bit = match key {
+            VK_RETURN => 1,
+            VK_SPACE => 2,
+            VK_ESCAPE => 4,
+            VK_C => 8,
+            _ => return self.key(key, mods),
+        };
+        if repeat && self.held_ui_keys & bit != 0 {
+            return true;
+        }
+        self.held_ui_keys &= !bit;
+        let ui_action = match key {
+            VK_C if !mods.ctrl => false,
+            VK_SPACE | VK_C => self.settings && self.editor.is_none() && !mods.alt,
+            _ => self.modal() || self.editor.is_some() || self.menu.is_some(),
+        };
+        if ui_action {
+            self.held_ui_keys |= bit;
+            if repeat {
+                return true;
+            }
+        }
+        self.key(key, mods)
+    }
+
     // Handled before TranslateMessage so a shortcut cannot leak a second WM_CHAR
     // (especially Ctrl+C, Alt combinations and Enter) into the child shell.
-    pub fn key(&mut self, key: u16, mods: Mods) -> bool {
+    pub(super) fn key(&mut self, key: u16, mods: Mods) -> bool {
         use Action as A;
         let Mods { ctrl, shift, alt } = mods;
         if (alt && matches!(key, VK_SPACE | VK_F4)) || key == VK_PROCESSKEY {
@@ -86,17 +116,20 @@ impl App {
         if self.editor.is_some() {
             return self.edit_key(key, mods);
         }
-        let mode = self
-            .session()
-            .map(Session::mode)
-            .unwrap_or_else(TermMode::empty);
-        if !self.modal()
+        let modal = self.modal();
+        let mode = if modal {
+            TermMode::empty()
+        } else {
+            self.session()
+                .map(Session::mode)
+                .unwrap_or_else(TermMode::empty)
+        };
+        if !modal
             && application_key(key, mods, mode)
             && let Some(bytes) = key_sequence(key, mods, mode)
             && let Some(session) = self.session()
         {
             session.type_input(bytes);
-            self.invalidate();
             return true;
         }
         if key == VK_F1 {
@@ -121,7 +154,10 @@ impl App {
             self.change_size(delta);
             return true;
         }
-        if self.modal() {
+        if modal {
+            if self.settings && !self.help && !alt {
+                self.settings_key(key, ctrl, shift);
+            }
             return true;
         }
         let group = self.group();
@@ -144,20 +180,7 @@ impl App {
             VK_INSERT if ctrl => A::Copy,
             VK_V if ctrl => A::Paste,
             VK_INSERT if shift => A::Paste,
-            VK_TAB if ctrl => {
-                let tabs: Vec<_> = self.ws.tabs().map(|t| t.id).collect();
-                let i = tabs
-                    .iter()
-                    .position(|id| *id == self.ws.active)
-                    .unwrap_or(0);
-                A::Activate(
-                    tabs[if shift {
-                        (i + tabs.len() - 1) % tabs.len()
-                    } else {
-                        (i + 1) % tabs.len()
-                    }],
-                )
-            }
+            VK_TAB if ctrl => self.ws.adjacent_tab(shift).map_or(A::Block, A::Activate),
             VK_1..=VK_9 if ctrl => {
                 let tab = self.ws.tabs().nth((key - VK_1) as usize);
                 tab.map_or(A::Block, |t| A::Activate(t.id))
@@ -176,7 +199,7 @@ impl App {
                 self.invalidate();
                 return true;
             }
-            VK_RETURN if self.session().is_none_or(|s| s.status.ended()) => A::Restart,
+            VK_RETURN if self.session().is_none_or(Session::ended) => A::Restart,
             _ => A::None,
         };
         if binding != A::None {
@@ -187,10 +210,44 @@ impl App {
             && let Some(data) = key_sequence(key, mods, mode)
         {
             s.type_input(data);
-            self.invalidate();
             return true;
         }
         false
+    }
+
+    fn settings_key(&mut self, key: u16, ctrl: bool, shift: bool) {
+        use Action as A;
+        if (key == VK_TAB && ctrl) || (!ctrl && matches!(key, VK_LEFT | VK_RIGHT)) {
+            let previous = key == VK_LEFT || (key == VK_TAB && shift);
+            if let Some(page) = cycle(Page::ALL.into_iter(), Some(self.page), previous) {
+                self.act(A::Page(page));
+            }
+            return;
+        }
+        if self.page != Page::About {
+            return;
+        }
+        match key {
+            VK_TAB | VK_UP | VK_DOWN if !ctrl => {
+                let items = std::iter::once(A::CopyVersion)
+                    .chain(ProjectLink::ALL.map(A::Project))
+                    .chain([A::Dismiss]);
+                let previous = key == VK_UP || (key == VK_TAB && shift);
+                self.about_focus = cycle(items, self.about_focus, previous);
+                self.tooltip = false;
+                self.invalidate();
+            }
+            VK_RETURN | VK_SPACE if !ctrl => {
+                if let Some(action) = self.about_focus {
+                    self.act(action);
+                }
+            }
+            VK_C if ctrl => match self.about_focus {
+                Some(A::Project(link)) => self.copy_text(link.url(), "已复制链接"),
+                _ => self.act(A::CopyVersion),
+            },
+            _ => {}
+        }
     }
 
     fn next_pane(&self, key: u16) -> Action {
@@ -320,6 +377,7 @@ impl App {
         if let Some(editor) = self.editor.as_mut() {
             editor.text.replace(text);
             self.edited();
+            self.invalidate();
         } else if !self.modal()
             && let Some(s) = self.session()
         {
@@ -329,7 +387,6 @@ impl App {
                 s.type_input(text.as_bytes());
             }
         }
-        self.invalidate();
     }
 
     pub fn drop_files(&mut self, paths: Vec<String>) {

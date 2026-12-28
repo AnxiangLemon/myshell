@@ -1,3 +1,4 @@
+use crate::about::ProjectLink;
 use crate::icons::Icon;
 use crate::input::Text;
 use crate::layout::Pt;
@@ -57,6 +58,11 @@ pub enum Page {
     Appearance,
     Ansi,
     Terminal,
+    About,
+}
+
+impl Page {
+    pub const ALL: [Self; 4] = [Self::Appearance, Self::Ansi, Self::Terminal, Self::About];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +95,8 @@ pub enum Action {
     Scroll(Id),
     Settings,
     Page(Page),
+    CopyVersion,
+    Project(ProjectLink),
     Help,
     Dismiss,
     CloseMenu,
@@ -109,6 +117,7 @@ pub enum Action {
     FontSize(i16),
     History(usize),
     Background(usize),
+    SoftwareRendering(bool),
     Pick(Pick),
     ResetFolder,
     OpenData,
@@ -150,6 +159,8 @@ impl Action {
             Open(List::Group(_)) => Some("分组选项"),
             CloseTab(_) => Some("关闭标签"),
             Settings => Some("设置    Ctrl+,"),
+            CopyVersion => Some("复制版本、架构和绘制方式"),
+            Project(link) => Some(link.url()),
             Help => Some("快捷键    F1"),
             Edit(Field::Find) => Some("查找终端输出    Ctrl+F"),
             Split(Axis::Right) => Some("向右分屏    Ctrl+Shift+D"),

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
+use std::time::Instant;
 
 use alacritty_terminal::term::TermMode;
 use anyhow::Result;
@@ -13,7 +14,7 @@ use crate::layout::{Layout, Pt, pt};
 use crate::platform::{self, Pick};
 use crate::pty::wide;
 use crate::shell::Shell;
-use crate::storage::Store;
+use crate::storage::{Autosave, Store};
 use crate::terminal::{Session, Status, TaskMonitor};
 use crate::theme::{Mode, Palette, Theme, parse_hex};
 use crate::workspace::{Axis, Id, MAX_FONT, MIN_FONT, Node, Workspace};
@@ -40,10 +41,11 @@ const HIDE_SCROLLBAR: usize = 8;
 const TASKS: usize = 9;
 const FIND: usize = 10;
 const RESIZE_RELEASE_MS: u32 = 16;
+const FRAME_MS: u32 = 15;
 
 pub struct App {
     hwnd: isize,
-    store: Store,
+    store: Autosave,
     ws: Workspace,
     profiles: Vec<Shell>,
     pub pending_profiles: Option<mpsc::Receiver<Vec<Shell>>>,
@@ -58,6 +60,7 @@ pub struct App {
     layout: Layout,
     scene: Scene,
     mouse: Pt,
+    tracking_leave: bool,
     hover: Action,
     navigation: navigation::Navigation,
     pub web_target: Option<String>,
@@ -68,6 +71,8 @@ pub struct App {
     confirm: Option<Confirm>,
     settings: bool,
     page: Page,
+    about_focus: Option<Action>,
+    held_ui_keys: u8,
     system_light: bool,
     palette: Palette,
     help: bool,
@@ -80,6 +85,8 @@ pub struct App {
     wheel: i32,
     minimized: bool,
     pending_output: Vec<Id>,
+    fast_repaint: bool,
+    next_echo: Option<Instant>,
     high_surrogate: Option<u16>,
     pub picker: Option<Pick>,
     folder: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -94,13 +101,13 @@ impl App {
         profiles: Vec<Shell>,
         pixels: (u32, u32, u32),
     ) -> Result<Self> {
-        let canvas = Canvas::new(hwnd, pixels.0, pixels.1, pixels.2)?;
+        let canvas = Canvas::new(hwnd, pixels, ws.settings.software_rendering)?;
         let system_light = platform::system_light();
         let appearance = &ws.settings.appearance;
         let palette = appearance.palette(appearance.current(system_light));
         let mut app = Self {
             hwnd,
-            store,
+            store: Autosave::new(store),
             ws,
             profiles,
             pending_profiles: None,
@@ -115,6 +122,7 @@ impl App {
             layout: Layout::default(),
             scene: Scene::default(),
             mouse: pt(-100., -100.),
+            tracking_leave: false,
             hover: Action::None,
             navigation: Default::default(),
             web_target: None,
@@ -125,6 +133,8 @@ impl App {
             confirm: None,
             settings: false,
             page: Page::Appearance,
+            about_focus: None,
+            held_ui_keys: 0,
             system_light,
             palette,
             help: false,
@@ -137,6 +147,8 @@ impl App {
             wheel: 0,
             minimized: false,
             pending_output: Vec::new(),
+            fast_repaint: false,
+            next_echo: None,
             high_surrogate: None,
             picker: None,
             folder: None,
@@ -178,8 +190,10 @@ impl App {
         }
     }
 
-    fn schedule_save(&self) {
-        self.timer(SAVE, 280);
+    fn schedule_save(&mut self) {
+        if self.store.request() {
+            self.timer(SAVE, 280);
+        }
     }
 
     fn show_scrollbar(&mut self, id: Id) {
@@ -207,8 +221,13 @@ impl App {
         }
         match id {
             SAVE => {
-                if let Err(e) = self.store.save(&self.ws) {
-                    self.toast(format!("保存失败 · {e}"));
+                match self.store.poll(&self.ws) {
+                    Ok(true) => self.toast("工作区暂未保存，正在自动重试"),
+                    Ok(false) => {}
+                    Err(e) => self.toast(format!("保存失败 · {e}")),
+                }
+                if let Some(delay) = self.store.poll_after_ms() {
+                    self.timer(SAVE, delay);
                 }
                 return;
             }
@@ -243,6 +262,7 @@ impl App {
                     repaint |= self.consume_output(id);
                 }
                 self.pending_output = ids;
+                self.fast_repaint = false;
                 if !repaint {
                     return;
                 }
@@ -276,7 +296,11 @@ impl App {
         for id in ids {
             self.consume_output(id);
         }
-        self.store.save(&self.ws)
+        let result = self.store.save(&self.ws);
+        if let Some(delay) = self.store.poll_after_ms() {
+            self.timer(SAVE, delay);
+        }
+        result
     }
 
     /// Called after the HWND has been destroyed and the message loop has ended.
@@ -332,8 +356,10 @@ impl App {
 
     pub fn minimize(&mut self) {
         self.minimized = true;
-        // Release the large render buffers only. Shrinking a running terminal
-        // grid here would reflow scrollback and signal a spurious PTY resize.
+        // Release spare storage without resizing the PTY or reflowing text.
+        for session in self.sessions.values() {
+            session.release_spare_rows();
+        }
         let _ = self.canvas.resize(1, 1, self.pixels.2);
     }
 
@@ -346,9 +372,15 @@ impl App {
         }
         self.minimized = false;
         self.maximized = maximized;
+        // The IME window is positioned in device pixels even when the caret
+        // stays at the same logical coordinates on the new display.
+        if dpi != self.pixels.2 {
+            self.scene.caret = None;
+        }
         self.pixels = (width, height, dpi);
         if self.canvas.resize(width, height, dpi).is_err()
-            && let Ok(canvas) = Canvas::new(self.hwnd, width, height, dpi)
+            && let Ok(canvas) =
+                Canvas::new(self.hwnd, self.pixels, self.ws.settings.software_rendering)
         {
             self.canvas = canvas;
         }
@@ -491,6 +523,15 @@ impl App {
                 }
             }
         }
+        // A pane can become visible while its only wakeup is still batched.
+        if !self.fast_repaint
+            && self
+                .pending_output
+                .iter()
+                .any(|&id| self.layout.pane(id).is_some())
+        {
+            self.schedule_output(true);
+        }
     }
 
     fn apply_history_limits(&self) {
@@ -516,6 +557,14 @@ impl App {
             .collect();
         self.sessions.retain(|id, _| existing.contains(id));
         self.errors.retain(|id, _| existing.contains(id));
+        // The old layout still identifies the panes we just left.
+        for pane in &self.layout.panes {
+            if self.ws.current().root.find(pane.id).is_none()
+                && let Some(session) = self.sessions.get(&pane.id)
+            {
+                session.release_spare_rows();
+            }
+        }
         self.reveal = true;
         self.relayout();
         if self.ws.settings.background_mib != 0 {
@@ -527,12 +576,40 @@ impl App {
     }
 
     pub fn output(&mut self, id: Id) {
-        // Signal::pending stays set until the next frame. Even a process
-        // producing megabytes of output sends at most one wakeup per frame.
-        if self.pending_output.is_empty() {
-            self.timer(REPAINT, if self.minimized { 200 } else { 15 });
+        if !self.sessions.contains_key(&id) {
+            return;
         }
-        self.pending_output.push(id);
+        let visible = self.layout.pane(id).is_some();
+        // Echo the first keystroke after an idle period without waiting for
+        // a Windows timer tick. A running foreground batch retains its deadline.
+        if visible
+            && !self.minimized
+            && !self.fast_repaint
+            && self.next_echo.is_none_or(|due| Instant::now() >= due)
+        {
+            if self.consume_output(id) {
+                self.invalidate();
+            }
+            return;
+        }
+        // Signal::pending stays set until we consume the batch. Keep parsing
+        // hidden panes at full speed but wake the UI less often for their logs.
+        self.schedule_output(visible);
+        // Explicit cwd/close checks can consume a signal ahead of its timer.
+        if !self.pending_output.contains(&id) {
+            self.pending_output.push(id);
+        }
+    }
+
+    fn schedule_output(&mut self, visible: bool) {
+        // Promote a slow batch once. Restarting a fast timer on every arrival
+        // could postpone the foreground indefinitely under continuous load.
+        if visible && !self.minimized && !self.fast_repaint {
+            self.fast_repaint = true;
+            self.timer(REPAINT, FRAME_MS);
+        } else if self.pending_output.is_empty() {
+            self.timer(REPAINT, 200);
+        }
     }
 
     fn consume_output(&mut self, id: Id) -> bool {
@@ -541,9 +618,19 @@ impl App {
         };
         let changes = session.take_changes();
         let visible = self.layout.pane(id).is_some();
-        let mut repaint = visible || !session.unread || changes.status.is_some() || changes.bell;
-        if !visible {
+        // ConPTY can deliver the newline and the new prompt separately.
+        // After an idle frame, allow one more immediate read. Only actual
+        // visible output counts, never the local notification for Enter.
+        if visible && !self.minimized && changes.output {
+            let now = Instant::now();
+            let frame = std::time::Duration::from_millis(FRAME_MS.into());
+            let idle = !self.fast_repaint && self.next_echo.is_none_or(|due| now >= due + frame);
+            self.next_echo = Some(if idle { now } else { now + frame });
+        }
+        let mut repaint = visible || changes.status.is_some() || changes.bell;
+        if !visible && changes.output && !session.unread {
             session.unread = true;
+            repaint = true;
         }
         if changes.task_changed {
             // Hidden tabs can already be unread and return to the same directory.
@@ -601,8 +688,9 @@ impl App {
         self.canvas.begin(p.bg);
         let scene = view::render(self, &self.canvas, p);
         if self.canvas.end().is_err() {
-            let (w, h, dpi) = self.pixels;
-            if let Ok(canvas) = Canvas::new(self.hwnd, w, h, dpi) {
+            if let Ok(canvas) =
+                Canvas::new(self.hwnd, self.pixels, self.ws.settings.software_rendering)
+            {
                 self.canvas = canvas;
                 self.relayout();
                 self.invalidate();
@@ -666,6 +754,7 @@ impl App {
         self.menu = None;
         self.editor = None;
         self.settings = false;
+        self.about_focus = None;
         self.help = false;
         self.tooltip = false;
     }
@@ -682,6 +771,7 @@ impl App {
             self.help = false;
         } else {
             self.settings = false;
+            self.about_focus = None;
         }
         self.invalidate();
     }
@@ -691,6 +781,16 @@ impl App {
             || self.settings
             || self.help
             || self.editor.as_ref().is_some_and(|e| e.field.dialog())
+    }
+
+    fn rendering_label(&self) -> &'static str {
+        if Canvas::software_forced() {
+            "软件绘制（环境变量）"
+        } else if self.ws.settings.software_rendering {
+            "软件绘制"
+        } else {
+            "自动绘制"
+        }
     }
 
     fn new_tab(&mut self, group: Id, shell: Shell, cwd: String) {
@@ -880,6 +980,11 @@ impl App {
         if busy.is_empty() {
             return false;
         }
+        // The confirmation is a snapshot. Include prompts still waiting
+        // for a background paint so the directory identifies the right job.
+        for &id in &busy {
+            self.consume_output(id);
+        }
         // Keep the sidebar's order and the split tree's leaf order. Do not
         // re-scan processes or move targets under the pointer during paint.
         let mut tasks = TaskList::default();
@@ -923,7 +1028,7 @@ impl App {
     }
 
     fn confirm_close(&self, action: Action) -> Option<Confirm> {
-        let live = |id: &Id| self.sessions.get(id).is_some_and(|s| !s.status.ended());
+        let live = |id: &Id| self.sessions.get(id).is_some_and(|s| !s.ended());
         let (title, verb) = match action {
             Action::CloseTab(id) if self.ws.tab(id)?.root.panes().iter().any(|p| live(&p.id)) => {
                 (format!("关闭「{}」？", self.ws.tab_title(id)?), "关闭标签")
@@ -967,6 +1072,24 @@ impl App {
     fn perform(&mut self, action: Action) {
         let old = self.active();
         use Action as A;
+        // A shell may have reported a new directory since the last paint.
+        // Read just the pane we are about to reuse, even if its WM_OUTPUT
+        // message is still queued behind the user's action.
+        match action {
+            A::Duplicate(tab) => {
+                if let Some(tab) = self.ws.tab(tab) {
+                    self.consume_output(tab.focus);
+                }
+            }
+            A::OpenDirectory
+            | A::CopyDirectory
+            | A::Restart
+            | A::Split(_)
+            | A::SelectShell(Choice::Replace | Choice::Split(_), _) => {
+                self.consume_output(old);
+            }
+            _ => {}
+        }
         match action {
             A::None
             | A::Block
@@ -1054,6 +1177,16 @@ impl App {
                     self.settings = true;
                 }
                 self.page = page;
+                self.about_focus = None;
+                return;
+            }
+            A::Project(link) => {
+                self.open_web(link.url().into());
+                return;
+            }
+            A::CopyVersion => {
+                let info = crate::about::version_info(self.rendering_label());
+                self.copy_text(&info, "已复制版本信息");
                 return;
             }
             A::Browse(light) => {
@@ -1134,6 +1267,21 @@ impl App {
                 return;
             }
             A::Font(font) => self.ws.settings.font = font,
+            A::SoftwareRendering(software) => {
+                if software == self.ws.settings.software_rendering || Canvas::software_forced() {
+                    return;
+                }
+                // Keep the current target and setting intact if creation fails.
+                let Ok(mut canvas) = Canvas::new(self.hwnd, self.pixels, software) else {
+                    self.toast("无法切换绘制方式，已保留原设置");
+                    return;
+                };
+                canvas.set_font(self.ws.settings.font, self.ws.settings.font_size);
+                self.canvas = canvas;
+                self.ws.settings.software_rendering = software;
+                self.schedule_save();
+                return;
+            }
             A::History(_) | A::Background(_) => {
                 match action {
                     A::History(n) => self.ws.settings.history_lines = n,
@@ -1247,9 +1395,7 @@ impl App {
                 return;
             }
             A::CopyDirectory => {
-                if platform::copy(self.hwnd, &self.dir()) {
-                    self.toast("已复制当前目录");
-                }
+                self.copy_text(&self.dir(), "已复制当前目录");
                 return;
             }
             A::OpenDirectory => {

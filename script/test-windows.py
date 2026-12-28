@@ -10,6 +10,7 @@ from ctypes import wintypes as wt
 from contextlib import contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -27,6 +28,9 @@ USER.EnumWindows.argtypes = (ENUM, wt.LPARAM)
 USER.GetWindowThreadProcessId.argtypes = (wt.HWND, ct.POINTER(wt.DWORD))
 USER.GetClassNameW.argtypes = (wt.HWND, wt.LPWSTR, ct.c_int)
 USER.PostMessageW.argtypes = (wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+USER.IsWindowEnabled.argtypes = (wt.HWND,)
+USER.GetLastActivePopup.argtypes = (wt.HWND,)
+USER.GetLastActivePopup.restype = wt.HWND
 USER.GetDpiForWindow.argtypes = (wt.HWND,)
 USER.GetWindowTextW.argtypes = (wt.HWND, wt.LPWSTR, ct.c_int)
 USER.GetClassLongPtrW.argtypes = (wt.HWND, ct.c_int)
@@ -224,6 +228,20 @@ class Client:
             try:
                 self.post(0x10)
                 assert self.proc.wait(timeout=7) == 0
+            except subprocess.TimeoutExpired as exc:
+                # Capture the state before killing our isolated process. A
+                # pending confirmation and a stalled shutdown look identical
+                # to wait(), particularly with a hidden window.
+                hwnd = find_window(self.proc.pid)
+                if hwnd:
+                    result = ct.c_size_t()
+                    responsive = USER.SendMessageTimeoutW(hwnd, 0, 0, 0, 2, 200, ct.byref(result))
+                    exc.add_note(f"Window exists, responds={bool(responsive)}, "
+                                 f"enabled={bool(USER.IsWindowEnabled(hwnd))}, "
+                                 f"popup={USER.GetLastActivePopup(hwnd) != hwnd}")
+                else:
+                    exc.add_note("Main window already destroyed")
+                raise
             finally:
                 self.kill()
 
@@ -304,6 +322,7 @@ def verify(exe, data):
         child.resize()
         initial = snapshot(data)
         assert [len(g["tabs"]) for g in initial["groups"]] == [3, 21]
+        assert initial["settings"]["software_rendering"] is True
         assert initial["groups"][1]["collapsed"]
         assert shells(child.proc.pid) == 1, "inactive tabs must not start a shell"
         print("PASS: 24 saved tabs, two groups, one live shell")
@@ -337,12 +356,21 @@ def verify(exe, data):
         child.click(244, 53)  # appearance
         child.click(176, 146)  # follow system, retaining both presets
         child.click(465, 53)  # terminal and workspace
-        child.click(650, 272)  # scrollback rows per pane
+        child.click(650, 245)  # scrollback rows per pane
         child.menu_item(1)  # 1000
-        child.click(650, 348)  # combined background scrollback budget
+        child.click(650, 310)  # combined background scrollback budget
         child.menu_item(2)  # 64 MiB
+        forced_software = "MYSHELL_SOFTWARE" in os.environ
+        if not forced_software:
+            child.click(580, 375)  # switch to automatic without restarting the shell
         child.key(27)
-        wait_for("settings persisted", lambda: (snapshot(data) or {}).get("settings", {}).get("background_mib") == 64)
+
+        def settings_saved():
+            settings = (snapshot(data) or {}).get("settings", {})
+            return (settings.get("background_mib") == 64
+                    and settings.get("software_rendering") == forced_software)
+
+        wait_for("settings persisted", settings_saved)
         saved = snapshot(data)
         tab = saved["groups"][0]["tabs"][0]
         settings = saved["settings"]
@@ -373,7 +401,7 @@ def verify(exe, data):
         restored = snapshot(data)
         assert restored["groups"] == saved["groups"]
         assert restored["settings"] == settings
-        print("PASS: forced restart, system mode, dark/light presets, accent, ANSI, contrast, font, history, size, focus, split and cwd")
+        print("PASS: forced restart, system mode, dark/light presets, accent, ANSI, contrast, font, history, rendering, size, focus, split and cwd")
         child.click(102, 202)  # second tab
         assert shells(child.proc.pid) == 3
         child.enter("echo switched>second.txt")
@@ -399,7 +427,11 @@ def verify_quick_close(exe, data, count=6):
     for n in range(count):
         child = Client(exe, data, wait_for_paint=n % 2 == 0)
         parents.append(child.proc)
-        child.close()
+        try:
+            child.close()
+        except subprocess.TimeoutExpired as exc:
+            exc.add_note(f"Quick close {n + 1}/{count}, waited for paint={n % 2 == 0}")
+            raise
     ids = " OR ".join(f"ParentProcessId={p.pid}" for p in parents)
     condition = f"({ids}) AND (Name='cmd.exe' OR Name='conhost.exe')"
     script = f'Get-CimInstance Win32_Process -Filter "{condition}" | Select-Object Name,ProcessId,ParentProcessId'

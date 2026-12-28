@@ -68,8 +68,8 @@ fn wsl_distro_is_a_value_never_a_switch() {
 fn wsl_windows_drives_go_to_explorer_without_a_network_share() {
     let shell = Shell::Wsl("Ubuntu-24.04".into());
     assert_eq!(
-        mounted_drive("/mnt/c/Users/anxia").as_deref(),
-        Some(r"C:\Users\anxia")
+        mounted_drive("/mnt/c/Users/demo").as_deref(),
+        Some(r"C:\Users\demo")
     );
     assert_eq!(
         mounted_drive("/mnt/D/我的项目/a & b").as_deref(),

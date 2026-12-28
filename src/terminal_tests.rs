@@ -17,7 +17,7 @@ impl Frame {
     /// In-memory render fixture without a PTY or shell profile.
     pub(crate) fn blank(size: Size) -> Self {
         Self {
-            cells: vec![Cell::default(); size.columns() * size.screen_lines()],
+            cells: Arc::new(vec![Cell::default(); size.columns() * size.screen_lines()]),
             colors: Colors::default(),
             alternate: false,
             selection: None,
@@ -414,6 +414,39 @@ fn widening_wrapped_rows_keeps_history_and_the_soft_wrap_at_the_boundary() {
 }
 
 #[test]
+fn early_prompt_and_late_ready_preserve_the_saved_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("offline");
+    for take_before_prompt in [false, true] {
+        let (grid, _rx) = test_grid(Theme::Pine);
+        let mut session = test_session(grid);
+        session.status = Status::Starting;
+        let launch = session.signal.launch(missing.to_str().unwrap()).unwrap();
+        if take_before_prompt {
+            assert!(session.take_changes().warning.is_none());
+        }
+        // A child can write OSC 9;9 before CreateProcess returns to the PTY
+        // control thread. The UI can consume it before the ready callback.
+        let mut marker = DirectoryMarker::default();
+        let home = shell::home();
+        marker.feed(format!("\x1b]9;9;{home}\x07").as_bytes(), &session.signal);
+        let changes = session.take_changes();
+        assert!(changes.cwd.is_none());
+        assert!(changes.warning.is_none());
+        assert_eq!(session.temporary_directory.as_deref(), Some(home.as_str()));
+
+        let path = dir.path().to_str().unwrap();
+        marker.feed(format!("\x1b]9;9;{path}\x07").as_bytes(), &session.signal);
+        assert_eq!(session.take_changes().cwd.as_deref(), Some(path));
+        assert!(session.temporary_directory.is_none());
+        session.signal.ready(launch.warning);
+        assert!(session.take_changes().warning.is_some());
+        assert!(session.temporary_directory.is_none());
+        assert_eq!(session.status, Status::Running);
+    }
+}
+
+#[test]
 fn missing_drive_does_not_replace_a_saved_project_with_home() {
     let dir = tempfile::tempdir().unwrap();
     let project = dir.path().join("offline");
@@ -428,9 +461,11 @@ fn missing_drive_does_not_replace_a_saved_project_with_home() {
         s.temporary_directory.is_some() && screen(s).contains('>')
     });
     s.type_input("echo MYSHELL_TEMP_OK\r");
+    let mut output = false;
     until(&mut s, |s, ch| {
         assert!(ch.cwd.is_none());
-        screen(s).matches("MYSHELL_TEMP_OK").count() >= 2
+        output |= ch.output;
+        output && screen(s).matches("MYSHELL_TEMP_OK").count() >= 2
     });
     s.type_input(format!("cd /d \"{}\"\r", dir.path().display()));
     until(&mut s, |s, ch| {
@@ -530,7 +565,7 @@ fn fragmented_directory_markers_do_not_depend_on_osc_titles() {
         id: 1,
         hwnd: 0,
         shell: Shell::Wsl("Ubuntu".into()),
-        pending: AtomicBool::new(false),
+        pending: AtomicU8::new(0),
         changes: Mutex::default(),
         command: Mutex::default(),
         input: tx.into(),
@@ -550,6 +585,22 @@ fn fragmented_directory_markers_do_not_depend_on_osc_titles() {
         signal.changes.lock().unwrap().cwd.take().as_deref(),
         Some("/home")
     );
+
+    // A partial escape, neighboring SGR or the ST terminator may straddle
+    // the read boundary. Never treat ordinary text as part of a prefix.
+    let log = "text]9;9;/bad\x07\x1b[31mred\x1b[0m\x1b\x1b]9;9;/test/中 文\x1b\\tail\x1b[0m";
+    for split in 0..=log.len() {
+        let mut marker = DirectoryMarker::default();
+        let (a, b) = log.as_bytes().split_at(split);
+        marker.feed(a, &signal);
+        marker.feed(b, &signal);
+        assert_eq!(
+            signal.changes.lock().unwrap().cwd.take().as_deref(),
+            Some("/test/中 文"),
+            "split at {split}"
+        );
+        assert_eq!(marker.matched, 0);
+    }
 }
 
 fn test_grid(theme: Theme) -> (Grid, mpsc::Receiver<Option<Vec<u8>>>) {
@@ -558,7 +609,7 @@ fn test_grid(theme: Theme) -> (Grid, mpsc::Receiver<Option<Vec<u8>>>) {
         id: 1,
         hwnd: 0,
         shell: Shell::Cmd,
-        pending: AtomicBool::new(false),
+        pending: AtomicU8::new(0),
         changes: Mutex::default(),
         command: Mutex::default(),
         input: input.into(),
@@ -580,6 +631,31 @@ fn test_session(grid: Grid) -> Session {
         unread: false,
         temporary_directory: None,
     }
+}
+
+#[test]
+fn local_wakeups_only_mark_output_when_a_pty_read_joins_the_batch() {
+    let (grid, _rx) = test_grid(Theme::Pine);
+    let mut session = test_session(grid);
+    session.signal.ready(None);
+    assert!(!session.take_changes().output);
+    session.select_all();
+    session.type_input("x");
+    assert!(!session.has_selection());
+    assert!(!session.take_changes().output);
+    session.type_input("\r");
+    assert!(!session.take_changes().output);
+
+    // Both orderings must retain one output mark until the UI consumes it.
+    session.signal.notify();
+    session.signal.notify_output();
+    assert!(session.take_changes().output);
+    assert!(!session.take_changes().output);
+    session.signal.notify_output();
+    session.signal.notify_output();
+    session.signal.notify();
+    assert!(session.take_changes().output);
+    assert!(!session.take_changes().output);
 }
 
 #[test]
@@ -822,6 +898,65 @@ fn links_include_ansi_directory_names_without_extensions() {
     assert_eq!(at(1, 1).unwrap().target, Target::Path("src".into()));
     assert!(at(6, 1).is_none());
     assert!(matches!(at(9, 2).unwrap().target, Target::Web(_)));
+}
+
+#[test]
+fn repeated_search_misses_follow_the_query_and_not_the_selection() {
+    let (mut grid, _) = test_grid(Theme::Pine);
+    grid.advance("Header\r\nǅA\r\nexample".as_bytes());
+    let session = test_session(grid);
+    let missing = |q| session.grid.lock().unwrap().search.known_miss(q);
+    assert!(!session.find("examples", false, false));
+    assert!(missing("examples"));
+    assert!(missing("examples123"));
+    assert!(!missing("example"));
+    assert!(!missing("examplesA"));
+    session.select_all();
+    assert!(session.has_selection());
+    assert!(!session.find("examples123", true, true));
+    assert!(!session.has_selection());
+    assert!(!session.find("examples", true, true));
+    assert!(session.find("example", false, true));
+    assert_eq!(session.selected().as_deref(), Some("example"));
+
+    // The titlecase letter folds to ǆ, but adding an uppercase letter
+    // makes the complete query case sensitive, restoring the exact match.
+    assert!(!session.find("ǅ", true, false));
+    assert!(session.find("ǅA", false, true));
+    assert_eq!(session.selected().as_deref(), Some("ǅA"));
+}
+
+#[test]
+fn search_misses_expire_on_output_sync_screen_switch_and_reflow() {
+    let (mut grid, _) = test_grid(Theme::Pine);
+    grid.advance(b"main");
+    let mut session = test_session(grid);
+    let append = |s: &Session, bytes: &[u8]| s.grid.lock().unwrap().advance(bytes);
+    assert!(!session.find("next", true, false));
+    append(&session, b"\r\nnext");
+    assert!(session.find("next", false, true));
+    append(&session, b"\x1b[?2026h\r\nsync");
+    assert!(!session.find("sync", true, false));
+    session.grid.lock().unwrap().flush_sync();
+    assert!(session.find("sync", true, true));
+    assert!(!session.find("alternate", true, false));
+    append(&session, b"\x1b[?1049h\x1b[Halternate");
+    assert!(session.find("alternate", true, true));
+    assert!(!session.find("main", true, true));
+    append(&session, b"\x1b[?1049l");
+    assert!(session.find("main", false, true));
+
+    let miss = |s: &Session| s.grid.lock().unwrap().search.known_miss("absent");
+    assert!(!session.find("absent", true, false));
+    assert!(miss(&session));
+    session.resize(Size { cols: 32, ..SIZE });
+    assert!(!miss(&session));
+    assert!(!session.find("absent", true, false));
+    session.set_history_limit(100);
+    assert!(!miss(&session));
+    assert!(!session.find("absent", true, false));
+    session.clear_history();
+    assert!(!miss(&session));
 }
 
 #[test]

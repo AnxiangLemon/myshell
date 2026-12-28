@@ -211,26 +211,136 @@ fn clean_end(mut s: &str) -> &str {
     s
 }
 
-fn without_position(s: &str) -> &str {
-    // Common diagnostics: src/main.rs:12:7 and main.go(12,7).
-    if let Some((base, loc)) = s.strip_suffix(')').and_then(|s| s.rsplit_once('('))
-        && !loc.is_empty()
-        && loc.bytes().all(|b| b.is_ascii_digit() || b == b',')
-    {
-        return base;
+fn annotation_end(s: &str) -> bool {
+    let s = s.strip_prefix('.').unwrap_or(s);
+    s.is_empty() || s.starts_with([' ', ',', ';', ')', ']', '}', '!', '?'])
+}
+
+// A path may end with a compiler location, even when its name contains spaces.
+// Accept :12:3 and (12, 3) but reject partial locations and stream names.
+fn location(s: &str, paren: bool) -> bool {
+    fn number(s: &str) -> Option<&str> {
+        let rest = s.trim_start_matches(|c: char| c.is_ascii_digit());
+        (rest.len() < s.len()).then_some(rest)
     }
+    let Some(mut rest) = number(s) else {
+        return false;
+    };
+    if paren {
+        if let Some(column) = rest.strip_prefix(',') {
+            let Some(tail) = number(column.trim_start()) else {
+                return false;
+            };
+            rest = tail;
+        }
+        let Some(tail) = rest.strip_prefix(')') else {
+            return false;
+        };
+        rest = tail;
+    } else if let Some(tail) = rest.strip_prefix(':').and_then(number) {
+        rest = tail;
+    }
+    annotation_end(rest.strip_prefix(':').unwrap_or(rest))
+}
+
+// Only scan a short lookahead for sizes. A long line full of opening brackets
+// must not cause a full suffix scan at each bracket.
+fn file_size(s: &str) -> bool {
+    let s = s[..s.floor_char_boundary(64.min(s.len()))].trim_start();
+    let s = ["文件大小", "大小", "file size", "size"]
+        .into_iter()
+        .find_map(|key| {
+            s.get(..key.len())?
+                .eq_ignore_ascii_case(key)
+                .then(|| s[key.len()..].trim_start_matches([' ', ':', '：', '=']))
+        })
+        .unwrap_or(s);
+    if !s.starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    let rest = s
+        .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, ',' | '.'))
+        .trim_start();
+    let end = rest
+        .find(|c: char| !c.is_alphabetic())
+        .unwrap_or(rest.len());
+    let (unit, tail) = rest.split_at(end);
+    let tail = tail.strip_prefix([')', ']']).unwrap_or(tail);
+    (annotation_end(tail) || tail.starts_with(edge))
+        && [
+            "B", "KB", "MB", "GB", "TB", "KiB", "MiB", "GiB", "TiB", "byte", "bytes", "字节",
+        ]
+        .iter()
+        .any(|u| unit.eq_ignore_ascii_case(u))
+}
+
+fn rooted(s: &str) -> bool {
+    drive(s)
+        || s.starts_with(['/', '\\'])
+        || ["./", ".\\", "../", "..\\", "~/", "~\\"]
+            .iter()
+            .any(|prefix| s.starts_with(prefix))
+}
+
+// The range stops at the column boundary. Read size labels across a full-width
+// colon, which is otherwise a field separator. No filesystem I/O on hover.
+fn path_prefix(text: &str, field: Range<usize>) -> &str {
+    let s = &text[field.clone()];
+    let last_sep = s.rfind(['/', '\\']).unwrap_or(0);
     let mut path = s;
-    for _ in 0..2 {
-        if let Some((base, n)) = path.rsplit_once(':')
-            && !n.is_empty()
-            && n.bytes().all(|b| b.is_ascii_digit())
-        {
-            path = base;
-        } else {
+    for (i, ch) in s.match_indices([':', '(', '[', ' ', ',', ';']) {
+        let after = &s[i + 1..];
+        let size = || file_size(&text[field.start + i + 1..]);
+        let end = match ch {
+            ":" => after.starts_with(' ') || location(after, false),
+            "(" | "[" => size() || (ch == "(" && !s[..i].ends_with(' ') && location(after, true)),
+            " " => {
+                size()
+                    || rooted(after)
+                    || (i > last_sep && after.starts_with('-'))
+                    || ["&& ", "→ ", "· ", "= ", "— ", "– "]
+                        .iter()
+                        .any(|sep| after.starts_with(sep))
+                    || after == "="
+            }
+            _ => i > last_sep && after.starts_with(' '),
+        };
+        if end {
+            path = s[..i].trim_end();
             break;
         }
     }
+    // Inspect prose only after stripping explicit annotations. Dots in
+    // "my.app copy.zip (3 MB)" or "My.App backup" belong to the name.
+    if !has_extension(path)
+        && !text[field.end..].trim_start().starts_with('>')
+        && let Some(sep) = path.rfind(['/', '\\'])
+    {
+        let name = &path[sep + 1..];
+        for (i, _) in name.match_indices(' ') {
+            if name[i + 1..].starts_with(['(', '[']) || name.ends_with(['.', '!', '?']) {
+                let part = name[..i].rsplit(' ').next().unwrap();
+                if !part.starts_with('.') && has_extension(part) {
+                    return &path[..sep + 1 + i];
+                }
+            }
+        }
+    }
     path
+}
+
+fn path_token(word: &str) -> &str {
+    let token = word.trim_start_matches(['(', '[', '{']);
+    if let Some((label, path)) = token.split_once(':')
+        && !label.contains(['\\', '/'])
+        && drive(path)
+    {
+        return path;
+    }
+    token
+        .split_once('=')
+        .filter(|(key, _)| !key.contains(['\\', '/']))
+        .map_or(token, |(_, value)| value)
 }
 
 fn resembles_path(s: &str) -> bool {
@@ -245,6 +355,10 @@ fn resembles_path(s: &str) -> bool {
     {
         return true;
     }
+    has_extension(s)
+}
+
+fn has_extension(s: &str) -> bool {
     s.rsplit_once('.').is_some_and(|(_, ext)| {
         !ext.is_empty()
             && ext.len() <= 20
@@ -282,44 +396,117 @@ fn address(word: &str) -> Option<(usize, Target)> {
     Some((start, host_port(clean_end(value))?))
 }
 
-// Use the shell's own delimiters for bare directory names and for paths
-// containing spaces. An arbitrary word in a log must remain ordinary text.
-fn shell_field(text: &str, point: usize) -> Option<(Range<usize>, Target)> {
-    let line = text.trim_start();
-    let mut start = text.len() - line.len();
-    let value = if let Some((user_host, rest)) = line.split_once(':')
-        && user_host.contains('@')
-        && !user_host.contains(char::is_whitespace)
-        && rest.starts_with(['/', '~'])
-        && let Some(end) = rest.match_indices(['$', '#']).find(|(i, _)| {
-            rest[i + 1..].is_empty() || rest[i + 1..].starts_with(char::is_whitespace)
-        }) {
-        start += user_host.len() + 1;
-        &rest[..end.0]
-    } else if let Some((_, name)) = line.split_once("<DIR>") {
-        let name = name.trim_start();
-        start = text.len() - name.len();
-        name.trim_end()
-    } else if line.starts_with('d')
-        && line.split_whitespace().next().is_some_and(|mode| {
-            (5..=6).contains(&mode.len())
-                && mode.contains('-')
-                && mode[1..].chars().all(|c| "-arlhs".contains(c))
-        })
-        && let Some((stamp, name)) = line.trim_end().rsplit_once("   ")
-        && stamp.contains(':')
-    {
-        start += stamp.len() + 3;
-        name
+// Parse the fixed columns of a CMD or PowerShell listing. The entire final
+// column is the name, even when it contains spaces or resembles a size.
+fn listing_name(line: &str) -> Option<&str> {
+    fn column(s: &str) -> Option<(&str, &str)> {
+        let (value, rest) = s.split_once(char::is_whitespace)?;
+        Some((value, rest.trim_start()))
+    }
+    let (first, rest) = column(line)?;
+    if first == "<DIR>" {
+        return Some(rest);
+    }
+    let mode = first.starts_with(['d', '-'])
+        && (5..=6).contains(&first.len())
+        && first[1..].chars().all(|c| "-arlhs".contains(c));
+    let (date, rest) = if mode {
+        column(rest)?
     } else {
-        return None;
+        // CMD pads the date column. A timestamp and a numeric log prefix
+        // alone do not imply that the remainder is a directory listing.
+        if !line[first.len()..].starts_with("  ") {
+            return None;
+        }
+        (first, rest)
     };
-    let hit = start..start + value.len();
-    (hit.contains(&point) && valid_path(value)).then(|| (hit, Target::Path(value.into())))
+    if !date.starts_with(|c: char| c.is_ascii_digit())
+        || date.matches(['/', '-', '.']).count() != 2
+        || !date
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '/' | '-' | '.'))
+    {
+        return None;
+    }
+    let (time, rest) = rest.split_once(char::is_whitespace)?;
+    if !time.contains(':') || !time.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        return None;
+    }
+    let rest = match column(rest) {
+        Some(("AM" | "PM", name)) => name,
+        _ => rest.trim_start(),
+    };
+    if mode && first.starts_with('d') {
+        return Some(rest);
+    }
+    let (size, name) = column(rest)?;
+    (size == "<DIR>"
+        || (size.starts_with(|c: char| c.is_ascii_digit())
+            && size
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, ',' | '.'))))
+    .then_some(name)
+}
+
+fn cd_arg(prefix: &str) -> bool {
+    prefix.split_whitespace().next_back().is_some_and(|prev| {
+        ["cd", "chdir", "pushd", "Set-Location"]
+            .iter()
+            .any(|cmd| prev.eq_ignore_ascii_case(cmd))
+    })
+}
+
+// Quoting takes precedence over punctuation within filenames. Keep rejected
+// URI schemes and non-visible cells out of plain path detection.
+fn quoted_path(text: &str, point: usize) -> Option<(Range<usize>, Target)> {
+    for (open, close) in [
+        ('"', '"'),
+        ('\'', '\''),
+        ('\u{60}', '\u{60}'),
+        ('“', '”'),
+        ('‘', '’'),
+    ] {
+        let Some(left) = text[..point].rfind(open) else {
+            continue;
+        };
+        let Some(right) = text[point..].find(close) else {
+            continue;
+        };
+        if right == 0 {
+            continue;
+        }
+        let hit = left + open.len_utf8()..point + right;
+        let value = &text[hit.clone()];
+        if let Some(address) = host_port(value) {
+            return Some((hit, address));
+        }
+        if value == value.trim()
+            && !value.contains("://")
+            && (resembles_path(value) || (cd_arg(&text[..left]) && valid_path(value)))
+        {
+            return Some((hit, Target::Path(value.into())));
+        }
+    }
+    None
 }
 
 pub(super) fn find(text: &str, point: usize) -> Option<(Range<usize>, Target)> {
     let here = text.get(point..)?.chars().next()?;
+    let line = text.trim_start();
+    if let Some(name) = listing_name(line)
+        && !name.contains(['/', '\\'])
+        && valid_path(name)
+    {
+        let start = text.len() - name.len();
+        let name = name.trim_end();
+        let hit = start..start + name.len();
+        return hit
+            .contains(&point)
+            .then(|| (hit, Target::Path(name.into())));
+    }
+    if let Some(hit) = quoted_path(text, point) {
+        return Some(hit);
+    }
     if edge(here) {
         return None;
     }
@@ -334,37 +521,23 @@ pub(super) fn find(text: &str, point: usize) -> Option<(Range<usize>, Target)> {
         return None;
     }
 
-    if let Some(hit) = shell_field(text, point) {
-        return Some(hit);
+    if let Some((user_host, rest)) = line.split_once(':')
+        && user_host.contains('@')
+        && !user_host.contains(char::is_whitespace)
+        && rest.starts_with(['/', '~'])
+        && let Some((end, _)) = rest.match_indices(['$', '#']).find(|(i, _)| {
+            rest[i + 1..].is_empty() || rest[i + 1..].starts_with(char::is_whitespace)
+        })
+    {
+        let start = text.len() - rest.len();
+        let hit = start..start + end;
+        if hit.contains(&point) && valid_path(&rest[..end]) {
+            return Some((hit, Target::Path(rest[..end].into())));
+        }
     }
     let field = bounds(text, point, edge);
-    let left = text[..field.start].chars().next_back();
     let right = text[field.end..].chars().next();
-    let quoted = matches!(
-        (left, right),
-        (Some('"'), Some('"'))
-            | (Some('\''), Some('\''))
-            | (Some('\u{60}'), Some('\u{60}'))
-            | (Some('“'), Some('”'))
-            | (Some('‘'), Some('’'))
-    );
-    let whole = &text[field.clone()];
-    let cd_arg = |i: usize| {
-        text[..i]
-            .split_whitespace()
-            .next_back()
-            .is_some_and(|prev| {
-                ["cd", "chdir", "pushd", "Set-Location"]
-                    .iter()
-                    .any(|cmd| prev.eq_ignore_ascii_case(cmd))
-            })
-    };
-    if quoted
-        && (resembles_path(whole) || (cd_arg(field.start - left?.len_utf8()) && valid_path(whole)))
-    {
-        return Some((field, Target::Path(whole.into())));
-    }
-    // Preserve spaces in a drive path in a prompt, a table field or a log.
+    // Preserve spaces inside a prompt, a table column or a diagnostic.
     let (first, last) = (
         text[..point]
             .rfind("  ")
@@ -373,45 +546,70 @@ pub(super) fn find(text: &str, point: usize) -> Option<(Range<usize>, Target)> {
             .find("  ")
             .map_or(field.end, |n| field.end.min(point + n)),
     );
-    let wide = &text[first..last];
-    let trimmed = wide
-        .char_indices()
-        .find(|(i, _)| drive(&wide[*i..]) && (*i == 0 || wide[..*i].ends_with([' ', '='])))
-        .map_or_else(|| wide.trim_start(), |(i, _)| &wide[i..]);
-    let start = first + wide.len() - trimmed.len();
-    let candidate = without_position(trimmed.trim_end());
-    if drive(candidate)
-        && candidate.contains(' ')
-        && valid_path(candidate)
-        && !candidate
-            .split(' ')
-            .skip(1)
-            .any(|part| drive(part) || part.starts_with('-'))
-    {
-        let hit = start..start + candidate.len();
-        if hit.contains(&point) {
-            return Some((hit, Target::Path(candidate.into())));
+    let wide = text[first..last].trim_end();
+    if wide.contains(' ') {
+        let mut start = first;
+        let mut origin = None;
+        let last_sep = wide.rfind(['/', '\\']).map_or(first, |i| first + i);
+        for part in wide.split(' ') {
+            let head = path_token(part);
+            let from = start + part.len() - head.len();
+            if from > point {
+                break;
+            }
+            if rooted(head) {
+                origin = Some(from);
+            } else if origin.is_none()
+                && head.contains(['/', '\\'])
+                && !head.starts_with('-')
+                && !has_extension(head)
+                && valid_path(head)
+            {
+                // In "git diff src/tools tests/a.rs:12" the two paths are
+                // separate arguments. A labeled or standalone column can
+                // instead contain a space in a relative directory name.
+                let label = text[first..from].trim_end();
+                if label.is_empty() || label.ends_with([':', '=']) || last_sep < start + part.len()
+                {
+                    origin = Some(from);
+                }
+            }
+            start += part.len() + 1;
+        }
+        if let Some(from) = origin {
+            let end = first + wide.len();
+            let prefix = path_prefix(text, from..end);
+            let candidate = clean_end(prefix);
+            let hit = from..from + candidate.len();
+            if hit.contains(&point)
+                && candidate.contains(' ')
+                && (drive(candidate)
+                    || prefix.len() < end - from
+                    || (candidate.starts_with('~') && right == Some('>')))
+                && valid_path(candidate)
+            {
+                return Some((hit, Target::Path(candidate.into())));
+            }
         }
     }
     if here.is_whitespace() {
         return None;
     }
-    let token = word.trim_start_matches(['(', '[', '{']);
-    let token = token
-        .split_once('=')
-        .filter(|(key, _)| !key.contains(['\\', '/']))
-        .map_or(token, |(_, value)| value);
+    let token = path_token(word);
     let start = range.start + word.len() - token.len();
-    if token == "/?" {
+    if token == "/?" || file_size(token) {
         return None;
     }
     let path = if matches!(token, "." | "..") {
         token
     } else {
-        without_position(clean_end(token))
+        // A position such as (12, 7) may cross the word boundary.
+        let prefix = path_prefix(text, start..last);
+        clean_end(&prefix[..prefix.len().min(token.len())])
     };
     let hit = start..start + path.len();
     (hit.contains(&point)
-        && (resembles_path(path) || (cd_arg(start) && !path.starts_with('-') && valid_path(path))))
+        && (resembles_path(path)
+            || (cd_arg(&text[..start]) && !path.starts_with('-') && valid_path(path))))
     .then(|| (hit, Target::Path(path.into())))
 }

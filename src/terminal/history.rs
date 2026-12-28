@@ -58,6 +58,19 @@ pub(super) fn prune_before_reflow(term: &mut Term<Proxy>, width: usize, limit: u
 }
 
 impl Session {
+    /// A short transcript can leave nearly 1,000 spare rows. Drop those
+    /// allocations when an idle pane leaves the screen. Never wait on an
+    /// active reader or discard any of the actual scrollback.
+    pub fn release_spare_rows(&self) {
+        if !self.has_task()
+            && let Ok(mut grid) = self.grid.try_lock()
+            && !grid.history_compacted
+            && !grid.term.mode().contains(TermMode::ALT_SCREEN)
+        {
+            grid.term.grid_mut().truncate();
+        }
+    }
+
     pub fn set_history_limit(&self, lines: usize) {
         let mut grid = self.grid.lock().unwrap();
         if grid.history_limit == lines {
@@ -66,11 +79,13 @@ impl Session {
         let follow = grid.term.grid().display_offset() == grid.bottom();
         let shrinking = lines < grid.history_limit;
         grid.history_limit = lines;
+        grid.history_compacted = false;
         grid.term.set_options(config(lines));
         if !grid.term.mode().contains(TermMode::ALT_SCREEN) {
             if shrinking {
                 // Release even Alacritty's spare rows for a background pane.
                 grid.term.grid_mut().truncate();
+                grid.history_compacted = grid.term.history_size() == lines;
             }
             grid.update_viewport(follow);
         } else if shrinking {

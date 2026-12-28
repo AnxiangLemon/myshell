@@ -141,13 +141,15 @@ pub fn draw(
         old.caret
     } else {
         let (caret, painted) = draw_cells(c, p, pane, &frame, focused, link, &mut colors);
-        // Don't keep a full bitmap for a sparse shell prompt. Links are
-        // transient, and the scrollbar is always drawn on top of the cache.
+        // A bitmap costs four bytes per physical pixel, even if most of the
+        // pane is blank. Short log lines can exceed the minimum glyph count
+        // while filling only a small fraction of a wide window.
         if let Some(old) = previous {
             old.bitmap.get_or_init(|| c.capture(pane.bounds));
         } else if let Some(cache) = &mut panes {
             cache.remove(&pane.id);
-            if painted >= 256 && link.is_none() {
+            let threshold = 256.max(frame.cells.len().div_ceil(4));
+            if painted >= threshold && link.is_none() {
                 cache.insert(
                     pane.id,
                     PaneImage {
@@ -207,7 +209,21 @@ fn draw_cells(
         .enumerate()
     {
         let y = pane.grid.y + cell.y * row as f32;
-        for (col, item) in line.iter().take(pane.size.cols as usize).enumerate() {
+        let line = &line[..line.len().min(pane.size.cols as usize)];
+        // A reflowed row can cross a physical line boundary. Keep the cursor
+        // and selection on the per-cell path in either part of that row.
+        let first = f.point(row, 0);
+        let last = f.point(row, line.len().saturating_sub(1));
+        let batch = link
+            .is_none_or(|l| l.cells.end <= row * f.cols || l.cells.start >= (row + 1) * f.cols)
+            && f.selection.is_none_or(|s| s.end < first || s.start > last)
+            && (f.cursor.shape == CursorShape::Hidden
+                || f.cursor.point < first
+                || f.cursor.point > last);
+        let mut next_col = 0;
+        while let Some(item) = line.get(next_col) {
+            let col = next_col;
+            next_col += 1;
             let flags = item.flags;
             if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                 continue;
@@ -228,7 +244,6 @@ fn draw_cells(
             {
                 continue;
             }
-            painted += 1;
             let x = pane.grid.x + cell.x * col as f32;
             let r = rect(x, y, cell.x * if wide { 2. } else { 1. }, cell.y);
             let Pair { mut fg, mut bg } = if selected {
@@ -239,6 +254,17 @@ fn draw_cells(
             if hot && !selected {
                 fg = p.accent_on(bg);
             }
+            if batch
+                && bg == background
+                && item.c.is_ascii_graphic()
+                && flags.is_empty()
+                && let Some((advance, ink)) = c.ascii_run(r, &line[col..], fg)
+            {
+                next_col = col + advance;
+                painted += ink;
+                continue;
+            }
+            painted += 1;
             let mut cursor = colors.cursor;
             if has_cursor {
                 caret = Some(pt(x, y + cell.y));

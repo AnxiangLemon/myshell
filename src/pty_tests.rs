@@ -45,6 +45,36 @@ fn cancelled_before_launch_never_starts_a_child() {
 }
 
 #[test]
+fn failed_launch_joins_both_pipes_before_returning() {
+    let tmp = tempfile::tempdir().unwrap();
+    let control = Control::new(80, 24).unwrap();
+    let mut launch = crate::shell::Shell::Cmd.launch("").unwrap();
+    launch.program = tmp.path().join("missing.exe");
+    let (tx, rx) = mpsc::channel();
+    let tx = Input::from(tx);
+    let reader = Arc::new(());
+    let guard = reader.clone();
+    assert!(
+        run(
+            launch,
+            control.clone(),
+            tx.clone(),
+            rx,
+            |_| panic!("failed launch reported ready"),
+            move |_| {
+                let _ = &guard;
+            },
+            || None
+        )
+        .is_err()
+    );
+    assert_eq!(control.shell_pid(), 0);
+    assert_eq!(Arc::strong_count(&reader), 1);
+    assert_eq!(Arc::strong_count(&control), 1);
+    assert!(!tx.reserve(1).unwrap().send(vec![0]));
+}
+
+#[test]
 fn reservations_bound_bytes_and_packets_until_the_write_completes() {
     let (tx, rx) = mpsc::channel();
     let queue = Input::from(tx);

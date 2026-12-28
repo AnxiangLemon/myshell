@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use super::*;
@@ -266,8 +267,8 @@ impl View<'_> {
             return;
         }
         let cwd = app.dir();
-        let label = tail(c, &cwd, (r.w - 52.).max(0.), 14);
-        let width = (c.measure(&label, 14) + 34.).min(r.w - 20.);
+        let (label, measured) = tail(c, &cwd, (r.w - 52.).max(0.), 14);
+        let width = (measured + 34.).min(r.w - 20.);
         if width > 34. {
             let path = r.at(10., 1., width, r.h - 2.);
             let over = self.hit(
@@ -314,29 +315,34 @@ impl View<'_> {
             0.
         };
         c.icon(r.at(12., 0., 18., r.h), icon, 15., p.accent_on(p.bg));
-        c.text(
-            r.at(36., 0., r.w - reserved - 50., r.h),
-            target.text(),
-            12,
-            p.fg,
-        );
+        let label = r.at(36., 0., r.w - reserved - 50., r.h);
+        // Keep the filename visible on narrow panes. For URLs the scheme
+        // and host at the beginning are the important part.
+        let text = match target {
+            Target::Path(path) => tail(c, path, label.w, 12).0,
+            _ => Cow::Borrowed(target.text()),
+        };
+        c.text(label, &text, 12, p.fg);
     }
 }
 
-fn tail(c: &Canvas, s: &str, width: f32, size: u16) -> String {
-    if c.measure(s, size) <= width {
-        return s.to_owned();
+fn tail<'a>(c: &Canvas, s: &'a str, width: f32, size: u16) -> (Cow<'a, str>, f32) {
+    let measured = c.measure(s, size);
+    if measured <= width {
+        return (Cow::Borrowed(s), measured);
     }
-    let chars: Vec<_> = s.char_indices().map(|(i, _)| i).chain([s.len()]).collect();
     let mut lo = 0;
-    let mut hi = chars.len() - 1;
+    let mut hi = s.len();
+    let available = width - c.measure("…", size);
     while lo < hi {
-        let mid = (hi + lo) / 2;
-        if c.measure(&s[chars[mid]..], size) > width - 16. {
-            lo = mid + 1;
+        let mid = s.floor_char_boundary((hi + lo) / 2);
+        if c.measure(&s[mid..], size) > available {
+            lo = s.ceil_char_boundary(mid + 1);
         } else {
             hi = mid;
         }
     }
-    format!("…{}", &s[chars[lo]..])
+    let label = format!("…{}", &s[lo..]);
+    let measured = c.measure(&label, size);
+    (Cow::Owned(label), measured)
 }

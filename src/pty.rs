@@ -54,7 +54,7 @@ impl Input {
     pub fn reserve(&self, len: usize) -> Option<Reservation<'_>> {
         let charge = len.checked_add(PACKET_COST)?;
         self.pending
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(charge)
                     .filter(|&next| next <= INPUT_BUDGET)
             })
@@ -464,9 +464,8 @@ pub fn run(
     }
     let console = Console(handle);
     drop((reader, writer));
-    let (child, pid) = spawn(&console, &launch)
-        .with_context(|| format!("无法启动 {}", launch.program.display()))?;
-    ready(launch.warning);
+    // Start both pipe workers before launching a child. Thread creation can
+    // fail under pressure, and an undrained console may block during close.
     let reader_control = control.clone();
     let reader = thread::Builder::new()
         .name("pty-read".into())
@@ -498,9 +497,27 @@ pub fn run(
                     break;
                 }
             }
-        })?;
-    control.pid.store(pid, Ordering::Release);
-    let status = wait(&console, &child, &control, sync);
+        });
+    let writer = match writer {
+        Ok(writer) => writer,
+        Err(error) => {
+            drop(console);
+            let _ = reader.join();
+            return Err(error.into());
+        }
+    };
+    let mut child = None;
+    let status = (|| {
+        if unsafe { WaitForSingleObject(control.stop.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+            return Ok(0);
+        }
+        let (handle, pid) = spawn(&console, &launch)
+            .with_context(|| format!("无法启动 {}", launch.program.display()))?;
+        let handle = child.insert(handle);
+        control.pid.store(pid, Ordering::Release);
+        ready(launch.warning);
+        Ok(wait(&console, handle, &control, sync)?)
+    })();
     control.pid.store(0, Ordering::Release);
     closed.store(true, Ordering::Release);
     let _ = tx.tx.send(None);
@@ -510,15 +527,19 @@ pub fn run(
     // hangup and hold the output pipe open forever. Give it a grace period
     // while the reader continues to drain, then end only that direct child.
     // SAFETY: this is the original process handle we own, never a reused PID.
-    unsafe {
+    if let Some(child) = child {
         let process = child.as_raw_handle();
-        if WaitForSingleObject(process, 850) == WAIT_TIMEOUT && TerminateProcess(process, 1) != 0 {
-            WaitForSingleObject(process, 300);
+        unsafe {
+            if WaitForSingleObject(process, 850) == WAIT_TIMEOUT
+                && TerminateProcess(process, 1) != 0
+            {
+                WaitForSingleObject(process, 300);
+            }
         }
     }
     let _ = reader.join();
     let _ = writer.join();
-    Ok(status?)
+    status
 }
 
 #[cfg(test)]

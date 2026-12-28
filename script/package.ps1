@@ -73,7 +73,9 @@ try {
         throw 'Install cargo-about with cargo install cargo-about --version 0.8.4 --locked --root target/native-tools'
     }
 
-    & cargo build --locked --release --target $target
+    # The pinned Cargo can strip host paths from file!() and panic locations.
+    # Keep this package-only option out of the manifest for older Cargo builds.
+    & cargo build --locked --release --target $target --config "profile.release.trim-paths='all'"
     if ($LASTEXITCODE) { throw 'Release build failed.' }
     $notices = Join-Path $release 'THIRD_PARTY_LICENSES.txt'
     & $about generate --locked --fail --target $target -c script/license-config.toml -o $notices script/license-notices.hbs

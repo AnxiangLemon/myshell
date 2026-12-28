@@ -51,6 +51,8 @@ impl App {
     }
 
     pub fn leave(&mut self) {
+        // WM_MOUSELEAVE consumes the registration even during capture.
+        self.tracking_leave = false;
         if self.drag.is_none() {
             self.mouse = pt(-100., -100.);
             self.hover = Action::None;
@@ -64,16 +66,14 @@ impl App {
         let old = self.mouse;
         self.mouse = p;
         let hit = self.hit(p);
-        if old.x < 0. {
+        if !self.tracking_leave && self.layout.screen().contains(p) {
             let mut track = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE,
                 hwndTrack: self.hwnd as _,
                 dwHoverTime: 0,
             };
-            unsafe {
-                TrackMouseEvent(&mut track);
-            }
+            self.tracking_leave = unsafe { TrackMouseEvent(&mut track) != 0 };
         }
         // WM_MOUSEMOVE may also be sent when the window changes under a
         // stationary pointer. Only real movement renews the idle timeout.
@@ -86,7 +86,8 @@ impl App {
             }
             self.show_scrollbar(id);
         }
-        if hit != self.hover {
+        let entered = hit != self.hover;
+        if entered {
             self.hover = hit;
             self.tooltip = false;
             if let Action::JumpToTask(id) = hit
@@ -103,6 +104,29 @@ impl App {
             }
             self.invalidate();
             self.cursor();
+        }
+        // Terminal mouse protocols report whole cells. Avoid taking the PTY
+        // lock or rescanning a Ctrl-hovered line for every pixel in a cell.
+        // Actual output changes still refresh the link during painting.
+        let prev = self.navigation.modifiers;
+        let same_cell = |area: PaneRect| {
+            let (x, y, _) = area.point(old);
+            let (col, row, _) = area.point(p);
+            (x, y, prev.ctrl, prev.alt, prev.shift) == (col, row, mods.ctrl, mods.alt, mods.shift)
+        };
+        if self.drag.is_none()
+            && let Action::Focus(id) = hit
+            && let Some(area) = self.layout.pane(id)
+        {
+            let changed = entered || !same_cell(area);
+            // Padding clamps to the first/last cell, but can't contain links.
+            if changed || area.grid.contains(old) != area.grid.contains(p) {
+                self.modifiers(mods);
+            }
+            if changed && !mods.shift {
+                self.report_motion(area, None, mods, p);
+            }
+            return;
         }
         self.modifiers(mods);
         match self.drag {
@@ -138,6 +162,12 @@ impl App {
                 }
             }
             Some(Drag::Selection(area)) => {
+                // Selection endpoints include the cell half. Outside the pane
+                // each move can scroll even if the clamped cell hasn't changed.
+                let point = area.point(p);
+                if p.y >= area.bounds.y && p.y <= area.bounds.bottom() && point == area.point(old) {
+                    return;
+                }
                 if let Some(s) = self.sessions.get(&area.id) {
                     if p.y < area.bounds.y {
                         s.scroll(Scroll::Delta(1));
@@ -145,16 +175,13 @@ impl App {
                     if p.y > area.bounds.bottom() {
                         s.scroll(Scroll::Delta(-1));
                     }
-                    let (col, row, right) = area.point(p);
+                    let (col, row, right) = point;
                     s.select(col, row, if right { Side::Right } else { Side::Left }, None);
                 }
             }
             Some(Drag::Mouse(area, button)) => {
-                if let Some(s) = self.sessions.get(&area.id)
-                    && s.mode()
-                        .intersects(TermMode::MOUSE_MOTION | TermMode::MOUSE_DRAG)
-                {
-                    self.mouse_report(area, button + 32, false, mods, p);
+                if !same_cell(area) {
+                    self.report_motion(area, Some(button), mods, p);
                 }
                 return;
             }
@@ -172,26 +199,39 @@ impl App {
                 }
             }
             Some(Drag::Scroll(id, grab)) => self.drag_scroll(id, grab, p.y),
-            None => {
-                if let Action::Focus(id) = hit
-                    && !mods.shift
-                    && let Some(area) = self.layout.pane(id)
-                    && let Some(s) = self.sessions.get(&id)
-                    && s.mode().contains(TermMode::MOUSE_MOTION)
-                    && area.point(old) != area.point(p)
-                {
-                    self.mouse_report(area, 35, false, mods, p);
-                }
-                return;
-            }
+            None => return,
         }
         self.invalidate();
     }
 
-    fn mouse_report(&self, area: PaneRect, button: usize, release: bool, mods: Mods, p: Pt) {
-        let (col, row, _) = area.point(p);
-        if let Some(s) = self.sessions.get(&area.id) {
-            s.send(mouse_sequence(s.mode(), button, col, row, release, mods));
+    fn report_motion(&self, area: PaneRect, held: Option<usize>, mods: Mods, p: Pt) {
+        let Some(s) = self.sessions.get(&area.id) else {
+            return;
+        };
+        let mode = s.mode();
+        if mode.contains(TermMode::MOUSE_MOTION)
+            || (held.is_some() && mode.contains(TermMode::MOUSE_DRAG))
+        {
+            let (col, row, _) = area.point(p);
+            s.send(mouse_sequence(
+                mode,
+                32 + held.unwrap_or(3),
+                col,
+                row,
+                false,
+                mods,
+            ));
+        }
+    }
+
+    fn release_mouse(&self, area: PaneRect, button: usize, mods: Mods, p: Pt) {
+        let Some(s) = self.sessions.get(&area.id) else {
+            return;
+        };
+        let mode = s.mode();
+        if mode.intersects(TermMode::MOUSE_MODE) {
+            let (col, row, _) = area.point(p);
+            s.send(mouse_sequence(mode, button, col, row, true, mods));
         }
     }
 
@@ -206,6 +246,9 @@ impl App {
 
     pub fn mouse_down(&mut self, p: Pt, button: usize, double: bool, mods: Mods) {
         let hit = self.hit(p);
+        if self.about_focus.take().is_some() {
+            self.invalidate();
+        }
         self.mouse = p;
         self.navigation.modifiers = mods;
         self.navigation.pressed = None;
@@ -227,12 +270,18 @@ impl App {
             if self.active() != id || self.editor.is_some() {
                 self.act(Action::Focus(id));
             }
+            // Relative links use the directory at mouse-down, even before
+            // the next batch of output is painted.
+            if mods.ctrl || button == 2 {
+                self.consume_output(id);
+            }
             let Some(s) = self.sessions.get(&id) else {
                 return;
             };
-            let report = s.mode().intersects(TermMode::MOUSE_MODE) && !mods.shift;
-            if report {
-                self.mouse_report(area, button, false, mods, p);
+            let mode = s.mode();
+            if mode.intersects(TermMode::MOUSE_MODE) && !mods.shift {
+                let (col, row, _) = area.point(p);
+                s.send(mouse_sequence(mode, button, col, row, false, mods));
                 self.drag = Some(Drag::Mouse(area, button));
             } else if button != 1
                 && mods.ctrl
@@ -279,6 +328,7 @@ impl App {
                 Action::Activate(id) | Action::CloseTab(id) => self.menu_at(List::Tab(id), p),
                 Action::ToggleGroup(id) => self.menu_at(List::Group(id), p),
                 Action::OpenDirectory => self.act(Action::CopyDirectory),
+                Action::Project(link) => self.copy_text(link.url(), "已复制链接"),
                 _ => {}
             }
             return;
@@ -314,19 +364,11 @@ impl App {
                     if let Some(editor) = &mut self.editor {
                         let text = &mut editor.text;
                         let x = p.x - self.scene.text_origin;
-                        let units = text
-                            .value
-                            .char_indices()
-                            .map(|(i, _)| i)
-                            .chain([text.value.len()]);
-                        let nearest = units
-                            .min_by_key(|&i| {
-                                ((self.canvas.measure(&text.value[..i], 14) - x).abs() * 10.) as i32
-                            })
-                            .unwrap_or(0);
-                        text.caret = nearest;
-                        if !mods.shift {
-                            text.anchor = nearest;
+                        if let Ok(nearest) = self.canvas.text_position(&text.value, 14, x) {
+                            text.caret = nearest;
+                            if !mods.shift {
+                                text.anchor = nearest;
+                            }
                         }
                     }
                 }
@@ -341,6 +383,10 @@ impl App {
     }
 
     pub fn cancel_drag(&mut self) {
+        // Losing capture prevents the normal button-up from reaching us.
+        if let Some(Drag::Mouse(area, button)) = self.drag {
+            self.release_mouse(area, button, self.navigation.modifiers, self.mouse);
+        }
         self.navigation.pressed = None;
         self.drag = None;
         self.pressed = Action::None;
@@ -361,7 +407,8 @@ impl App {
             ReleaseCapture();
         }
         match drag {
-            Some(Drag::Link(_, from)) => {
+            Some(Drag::Link(area, from)) => {
+                self.consume_output(area.id);
                 // Re-read on release. Scrolling output or changing panes
                 // between down and up must never open a different address.
                 if button == 0
@@ -387,7 +434,7 @@ impl App {
                 }
                 self.refresh_workspace();
             }
-            Some(Drag::Mouse(area, b)) => self.mouse_report(area, b, true, mods, p),
+            Some(Drag::Mouse(area, b)) => self.release_mouse(area, b, mods, p),
             Some(Drag::Side | Drag::Divider(_)) => {
                 self.timer(RESIZE, RESIZE_RELEASE_MS);
                 self.schedule_save();
@@ -446,8 +493,10 @@ impl App {
                 && !mods.shift
                 && self.hit(p) != Action::Scroll(area.id)
             {
+                let (col, row, _) = area.point(p);
+                let button = if steps > 0 { 64 } else { 65 };
                 for _ in 0..steps.unsigned_abs() {
-                    self.mouse_report(area, if steps > 0 { 64 } else { 65 }, false, mods, p);
+                    s.send(mouse_sequence(mode, button, col, row, false, mods));
                 }
             } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL)
                 && !mods.shift

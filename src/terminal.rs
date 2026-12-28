@@ -1,8 +1,8 @@
 //! Each live pane owns an Alacritty grid. Copy the visible cells before drawing:
 //! DirectWrite and the file system must never be called under the terminal lock.
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -80,8 +80,11 @@ impl Status {
 
 #[derive(Default)]
 pub struct Changes {
+    /// A PTY read completed, not just an input or state notification.
+    pub output: bool,
     pub cwd: Option<String>,
     pub warning: Option<String>,
+    fallback: bool,
     pub status: Option<Status>,
     pub bell: bool,
     pub task_changed: bool,
@@ -105,19 +108,53 @@ struct Signal {
     id: Id,
     hwnd: isize,
     shell: Shell,
-    pending: AtomicBool,
+    pending: AtomicU8,
     changes: Mutex<Changes>,
     command: Mutex<Command>,
     input: Input,
 }
 
 impl Signal {
+    const POSTED: u8 = 1;
+    const OUTPUT: u8 = 2;
+
+    fn launch(&self, cwd: &str) -> Result<shell::Launch> {
+        let launch = self.shell.launch(cwd)?;
+        // The reader can report the first prompt before CreateProcess
+        // returns. Register the fallback before starting either pipe.
+        if launch.warning.is_some() {
+            self.changes.lock().unwrap().fallback = true;
+        }
+        Ok(launch)
+    }
+
+    fn ready(&self, warning: Option<String>) {
+        let mut changes = self.changes.lock().unwrap();
+        changes.status = Some(Status::Running);
+        changes.warning = warning;
+        drop(changes);
+        self.notify();
+    }
+
     fn notify(&self) {
-        if self.hwnd != 0 && !self.pending.swap(true, Ordering::AcqRel) {
-            // No pointers are sent to the UI. Stale notifications can be discarded.
-            if unsafe { PostMessageW(self.hwnd as _, WM_OUTPUT, self.id as usize, 0) } == 0 {
-                self.pending.store(false, Ordering::Release);
-            }
+        self.post(0);
+    }
+
+    fn notify_output(&self) {
+        self.post(Self::OUTPUT);
+    }
+
+    fn post(&self, flags: u8) {
+        // A local wakeup can already be queued when output arrives. Merge
+        // both bits with one atomic operation per read, without a mutex.
+        let previous = self
+            .pending
+            .fetch_or(Self::POSTED | flags, Ordering::AcqRel);
+        if self.hwnd != 0
+            && previous & Self::POSTED == 0
+            && unsafe { PostMessageW(self.hwnd as _, WM_OUTPUT, self.id as usize, 0) } == 0
+        {
+            self.pending.fetch_and(!Self::POSTED, Ordering::Release);
         }
     }
 }
@@ -156,7 +193,17 @@ impl DirectoryMarker {
         if self.matched == 0 && !bytes.contains(&0x1b) {
             return;
         }
-        for &byte in bytes {
+        let mut bytes = bytes.iter();
+        loop {
+            // Ordinary log text between ANSI sequences cannot start a
+            // marker. Only skip it while outside a partial prefix or OSC.
+            if self.matched == 0 {
+                if !bytes.any(|&b| b == 0x1b) {
+                    break;
+                }
+                self.matched = 1;
+            }
+            let Some(&byte) = bytes.next() else { break };
             if self.matched == 2 {
                 self.cmd_title = byte == b'0' && signal.shell == Shell::Cmd;
             }
@@ -212,13 +259,18 @@ impl DirectoryMarker {
 
 struct Grid {
     term: Term<Proxy>,
+    // Only an already displayed pane keeps a snapshot alive. Hidden tabs
+    // must not retain a second copy of their cells.
+    snapshot: Option<(Line, Weak<Vec<Cell>>)>,
     search: search::Search,
-    parser: Processor,
+    parser: Option<Processor>,
     signal: Arc<Signal>,
     events: mpsc::Receiver<Event>,
     palette: Palette,
     size: Size,
     history_limit: usize,
+    history_started: bool,
+    history_compacted: bool,
     // ConPTY can repaint in multiple reads. Keep the ability to fill spare
     // rows separate from the space available in any single repaint.
     fit_history: bool,
@@ -345,14 +397,17 @@ impl Grid {
         let (tx, events) = mpsc::channel();
         Self {
             history_limit: config.scrolling_history,
+            history_started: false,
+            history_compacted: false,
             fit_history: false,
             bottom_offset: 0,
             has_short_wraps: false,
             joined: JoinedRow::default(),
             wide_padding: Vec::new(),
             term: Term::new(config, &size, Proxy(tx)),
+            snapshot: None,
             search: search::Search::default(),
-            parser: Processor::new(),
+            parser: None,
             signal,
             events,
             palette,
@@ -362,6 +417,9 @@ impl Grid {
 
     fn resize(&mut self, size: Size) {
         let follow = self.term.grid().display_offset() == self.bottom_offset;
+        if size.cols != self.size.cols || size.rows > self.size.rows {
+            self.history_compacted = false;
+        }
         // Width changes also free rows when soft wraps collapse. Only keep a
         // screen separate if its previous contents were cleared into history.
         if !self.term.mode().contains(TermMode::ALT_SCREEN) {
@@ -520,6 +578,10 @@ impl Grid {
     }
 
     fn update_viewport(&mut self, follow: bool) {
+        // Output (including sync flushes), reflow and history edits all pass
+        // here. Selection and cursor state are read separately each paint.
+        self.snapshot = None;
+        self.search.invalidate();
         let term = &mut self.term;
         if term.mode().contains(TermMode::ALT_SCREEN) {
             self.joined = JoinedRow::default();
@@ -528,6 +590,8 @@ impl Grid {
         // ConPTY's initial clear can save a blank row. Trim only the empty
         // prefix so every scroll path stops at the same first visible row.
         let mut history = term.history_size();
+        let first_batch = !self.history_started && history > 0;
+        self.history_started |= history > 0;
         while history > 0 && blank_row(term.grid(), Line(-(history as i32))) {
             history -= 1;
         }
@@ -535,8 +599,27 @@ impl Grid {
             term.grid_mut().update_history(history);
             term.grid_mut().update_history(self.history_limit);
         }
+        // Alacritty grows scrollback in batches of 1000 rows. Reclaim an
+        // empty startup batch and any surplus once the limit is reached.
+        // Do not rotate the ring buffer on each clear or scroll.
         if history == 0 {
+            if first_batch {
+                term.grid_mut().truncate();
+            }
+            self.history_compacted = false;
             self.has_short_wraps = false;
+        } else if history == self.history_limit && !self.history_compacted {
+            term.grid_mut().truncate();
+            self.history_compacted = true;
+        }
+        // A removed anchor must not consume Ctrl+C or become selectable
+        // again when new output fills the same scrollback coordinates.
+        if term
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.intersects_range(..term.topmost_line()))
+        {
+            term.selection = None;
         }
         // Recompute from the last occupied row, including the cursor. A
         // temporary cursor move during repaint must not ratchet this down.
@@ -696,19 +779,23 @@ impl Grid {
     }
 
     fn parse(&mut self, bytes: &[u8]) {
+        let advance = |grid: &mut Self, bytes: &[u8]| {
+            grid.parser
+                .get_or_insert_with(Processor::new)
+                .advance(&mut grid.term, bytes);
+            grid.dispatch();
+        };
         // Avoid fragmenting ordinary Windows paths at every backslash.
         // A query mark in the previous read can be followed by BEL or ST.
         if !bytes.contains(&b'?') && !matches!(bytes, [b'\x07' | b'\\', ..] | [b'\x1b', b'\\', ..])
         {
-            self.parser.advance(&mut self.term, bytes);
-            self.dispatch();
+            advance(self, bytes);
             return;
         }
         // A query and a palette reset may share a single PTY read. Process
         // OSC terminators (BEL and ST) in order, including fragmented queries.
         for part in bytes.split_inclusive(|b| matches!(b, b'\x07' | b'\\')) {
-            self.parser.advance(&mut self.term, part);
-            self.dispatch();
+            advance(self, part);
         }
     }
 
@@ -720,28 +807,46 @@ impl Grid {
         }
     }
 
+    fn sync_timeout(&self) -> Option<Instant> {
+        self.parser.as_ref()?.sync_timeout().sync_timeout()
+    }
+
     // The existing PTY control thread services this deadline even when no
     // window is painting (background tab, minimized window, suspended redraw).
     fn sync_deadline(&mut self) -> Option<Instant> {
-        self.parser.sync_timeout().sync_timeout()?;
+        let timeout = self.sync_timeout()?;
         if self.finish_expired_sync() {
-            return self.parser.sync_timeout().sync_timeout();
+            return Some(timeout);
         }
         self.signal.notify();
         None
     }
 
     fn finish_expired_sync(&mut self) -> bool {
-        if let Some(timeout) = self.parser.sync_timeout().sync_timeout() {
+        if let Some(timeout) = self.sync_timeout() {
             if timeout > Instant::now() {
                 return true;
             }
-            self.process_output(|grid| {
-                grid.parser.stop_sync(&mut grid.term);
-                grid.dispatch();
-            });
+            self.flush_sync();
         }
         false
+    }
+
+    fn flush_sync(&mut self) {
+        self.process_output(|grid| {
+            grid.parser.as_mut().unwrap().stop_sync(&mut grid.term);
+            grid.dispatch();
+        });
+    }
+
+    // After EOF no control thread or future paint is guaranteed. Commit
+    // the last synchronized update before releasing VTE's 2 MiB buffer.
+    fn finish_output(&mut self) {
+        if self.sync_timeout().is_some() {
+            self.flush_sync();
+        }
+        self.parser = None;
+        self.term.grid_mut().truncate();
     }
 }
 
@@ -766,7 +871,7 @@ pub struct Session {
 }
 
 pub struct Frame {
-    pub cells: Vec<Cell>,
+    pub cells: Arc<Vec<Cell>>,
     pub colors: Colors,
     pub alternate: bool,
     pub selection: Option<SelectionRange>,
@@ -793,7 +898,7 @@ impl Frame {
             && self.selection == other.selection
             && self.first_line == other.first_line
             && self.joined == other.joined
-            && self.cells == other.cells
+            && (Arc::ptr_eq(&self.cells, &other.cells) || self.cells == other.cells)
             && (0..alacritty_terminal::term::color::COUNT)
                 .all(|i| self.colors[i] == other.colors[i])
     }
@@ -811,7 +916,7 @@ impl Session {
             id: pane.id,
             hwnd,
             shell: pane.shell.clone(),
-            pending: AtomicBool::new(false),
+            pending: AtomicU8::new(0),
             changes: Mutex::default(),
             command: Mutex::default(),
             input: tx.into(),
@@ -836,34 +941,28 @@ impl Session {
                 let flush = grid.clone();
                 let watch = control.clone();
                 let mut marker = DirectoryMarker::default();
-                let result = signal.shell.launch(&cwd).and_then(|launch| {
+                let result = signal.launch(&cwd).and_then(|launch| {
                     pty::run(
                         launch,
                         control,
                         signal.input.clone(),
                         rx,
-                        |warning| {
-                            {
-                                let mut changes = signal.changes.lock().unwrap();
-                                changes.status = Some(Status::Running);
-                                changes.warning = warning;
-                            }
-                            signal.notify();
-                        },
+                        |warning| signal.ready(warning),
                         move |data| {
                             marker.feed(data, &notify);
                             let mut grid = grid.lock().unwrap();
-                            let watching = grid.parser.sync_timeout().sync_timeout().is_some();
+                            let watching = grid.sync_timeout().is_some();
                             grid.advance(data);
-                            if !watching && grid.parser.sync_timeout().sync_timeout().is_some() {
+                            if !watching && grid.sync_timeout().is_some() {
                                 watch.watch_sync();
                             }
                             drop(grid);
-                            notify.notify();
+                            notify.notify_output();
                         },
                         || flush.lock().unwrap().sync_deadline(),
                     )
                 });
+                flush.lock().unwrap().finish_output();
                 let status = match result {
                     Ok(code) => Status::Exited(code),
                     Err(error) => Status::Failed(format!("{error:#}")),
@@ -874,14 +973,29 @@ impl Session {
         Ok((session, worker))
     }
 
+    /// Restart and close decisions cannot wait for a background repaint.
+    /// Painting itself uses the cached status without locking each tab.
+    pub fn ended(&self) -> bool {
+        self.status.ended()
+            || self
+                .signal
+                .changes
+                .lock()
+                .unwrap()
+                .status
+                .as_ref()
+                .is_some_and(Status::ended)
+    }
+
     pub fn take_changes(&mut self) -> Changes {
-        self.signal.pending.store(false, Ordering::Release);
+        let pending = self.signal.pending.swap(0, Ordering::AcqRel);
         let mut changes = std::mem::take(&mut *self.signal.changes.lock().unwrap());
+        changes.output = pending & Signal::OUTPUT != 0;
         if let Some(status) = &changes.status {
             self.status = status.clone();
         }
         let wsl = matches!(self.signal.shell, Shell::Wsl(_));
-        if changes.warning.is_some() {
+        if changes.fallback {
             self.temporary_directory = Some(if wsl { "~".into() } else { shell::home() });
         }
         if let (Some(temp), Some(cwd)) = (&self.temporary_directory, &changes.cwd) {
@@ -912,14 +1026,28 @@ impl Session {
     pub fn frame(&self) -> Frame {
         let mut grid = self.grid.lock().unwrap();
         let syncing = grid.finish_expired_sync();
-        let term = &grid.term;
+        let bottom = grid.bottom();
+        let Grid {
+            term,
+            joined,
+            snapshot,
+            ..
+        } = &mut *grid;
         let content = term.renderable_content();
-        let mut cells = Vec::with_capacity(term.columns() * term.screen_lines());
         let first_line = Line(-(content.display_offset as i32));
-        for row in 0..term.screen_lines() {
-            grid.joined
-                .append(term.grid(), first_line + row, &mut cells);
-        }
+        let cells = snapshot
+            .as_ref()
+            .filter(|(line, _)| *line == first_line)
+            .and_then(|(_, previous)| previous.upgrade())
+            .unwrap_or_else(|| {
+                let mut cells = Vec::with_capacity(term.columns() * term.screen_lines());
+                for row in 0..term.screen_lines() {
+                    joined.append(term.grid(), first_line + row, &mut cells);
+                }
+                let cells = Arc::new(cells);
+                *snapshot = Some((first_line, Arc::downgrade(&cells)));
+                cells
+            });
         Frame {
             cells,
             colors: *content.colors,
@@ -927,10 +1055,10 @@ impl Session {
             selection: content.selection,
             cursor: content.cursor,
             first_line,
-            joined: grid.joined,
-            offset: content.display_offset.saturating_sub(grid.bottom()),
+            joined: *joined,
+            offset: content.display_offset.saturating_sub(bottom),
             cols: term.columns(),
-            history: term.history_size().saturating_sub(grid.bottom()),
+            history: term.history_size().saturating_sub(bottom),
             syncing,
         }
     }
@@ -944,7 +1072,13 @@ impl Session {
     }
 
     pub fn mode(&self) -> TermMode {
-        *self.grid.lock().unwrap().term.mode()
+        // Keep the final screen for review, but release any input grabs
+        // left behind by an application that exited without restoring modes.
+        if self.status.ended() {
+            TermMode::empty()
+        } else {
+            *self.grid.lock().unwrap().term.mode()
+        }
     }
 
     fn reserve_input(&self, data: &[u8]) -> Option<pty::Reservation<'_>> {
@@ -973,9 +1107,9 @@ impl Session {
         };
         // Enter and unbracketed multi-line paste submit with CR. Bracketed
         // paste contains LF, and mouse/focus/terminal replies bypass this path.
-        if data.contains(&b'\r')
-            || (data == b"\n" && matches!(self.signal.shell, Shell::GitBash | Shell::Wsl(_)))
-        {
+        let submitted = data.contains(&b'\r')
+            || (data == b"\n" && matches!(self.signal.shell, Shell::GitBash | Shell::Wsl(_)));
+        if submitted {
             let multiline =
                 self.signal.shell == Shell::Cmd && data.split(|&b| b == b'\r').nth(2).is_some();
             // Hold the command lock across enqueue, so even an immediate
@@ -996,25 +1130,47 @@ impl Session {
                 command.check_background = true;
                 drop(command);
                 self.signal.changes.lock().unwrap().task_changed = true;
-                self.signal.notify();
             }
         } else if !reservation.send(data) {
             return;
         }
         let mut grid = self.grid.lock().unwrap();
-        grid.term.selection = None;
+        let selected = grid.term.selection.take().is_some();
         let bottom = grid.bottom();
+        let scrolled = grid.term.grid().display_offset() != bottom;
         grid.set_offset(bottom);
+        drop(grid);
+        // Ordinary input becomes visible on PTY echo. Coalesce local changes
+        // with that output instead of requesting two paints for each key.
+        if submitted || selected || scrolled {
+            self.signal.notify();
+        }
     }
 
     pub fn paste(&self, text: &str) {
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        if self.mode().contains(TermMode::BRACKETED_PASTE) {
-            let text = text.replace(['\x1b', '\x03'], "");
-            self.type_input(format!("\x1b[200~{text}\x1b[201~"));
-        } else {
-            self.type_input(text.replace('\n', "\r"));
+        let bracketed = self.mode().contains(TermMode::BRACKETED_PASTE);
+        let mut data = Vec::with_capacity(text.len() + if bracketed { 12 } else { 0 });
+        if bracketed {
+            data.extend_from_slice(b"\x1b[200~");
         }
+        let newline = if bracketed { b'\n' } else { b'\r' };
+        let mut cr = false;
+        for byte in text.bytes() {
+            match byte {
+                b'\n' if cr => {}
+                b'\r' | b'\n' => data.push(newline),
+                b'\x1b' | b'\x03' if bracketed => {}
+                _ => data.push(byte),
+            }
+            cr = byte == b'\r';
+        }
+        if bracketed {
+            data.extend_from_slice(b"\x1b[201~");
+        }
+        // The input queue charges by length. Do not keep the capacity of
+        // a large clipboard payload if filtering removed most of its bytes.
+        data.shrink_to_fit();
+        self.type_input(data);
     }
 
     pub fn scroll(&self, scroll: Scroll) {
@@ -1035,6 +1191,7 @@ impl Session {
     pub fn clear_history(&self) {
         let mut grid = self.grid.lock().unwrap();
         grid.term.clear_screen(ClearMode::Saved);
+        grid.term.grid_mut().truncate();
         grid.update_viewport(false);
     }
 

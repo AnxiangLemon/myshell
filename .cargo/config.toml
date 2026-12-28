@@ -1,2 +1,11 @@
 [target.'cfg(target_env = "msvc")']
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Workspace snapshots use private connections and serde_json. No SQLite
+# extensions, full-text indexes, spatial indexes or query statistics are used.
+LIBSQLITE3_FLAGS = """\
+    -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 \
+    -USQLITE_ENABLE_RTREE -DSQLITE_OMIT_JSON -USQLITE_ENABLE_COLUMN_METADATA \
+    -USQLITE_ENABLE_DBSTAT_VTAB -USQLITE_ENABLE_STAT4 -DSQLITE_OMIT_SHARED_CACHE \
+    -USQLITE_ENABLE_LOAD_EXTENSION -DSQLITE_OMIT_LOAD_EXTENSION"""
