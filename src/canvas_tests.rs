@@ -55,26 +55,30 @@ fn with_bitmap(width: i32, height: i32, test: impl FnOnce(&mut Canvas, &dyn Fn()
 #[test]
 fn batched_monospace_matches_individual_cells() {
     use crate::{layout::Layout, shell::Shell, workspace::Workspace};
-    with_bitmap(768, 544, |c, pixels| {
-        let mut mismatches = Vec::new();
-        let mut ws = Workspace::new(Shell::Cmd);
-        let chars: Vec<_> = ('!'..='~')
-            .map(|ch| Cell {
-                c: ch,
-                ..Default::default()
-            })
-            .collect();
+    let mut mismatches = Vec::new();
+    let mut ws = Workspace::new(Shell::Cmd);
+    let chars: Vec<_> = ('!'..='~')
+        .map(|ch| Cell {
+            c: ch,
+            ..Default::default()
+        })
+        .collect();
 
-        for dpi in [96u32, 120, 144, 168, 192] {
-            let scale = dpi as f32 / 96.;
-            c.pixel = 1. / scale;
-            unsafe {
-                c.d2d.SetDpi(dpi as f32, dpi as f32);
-            }
-            for (font, name) in FONTS.iter().enumerate() {
+    // Isolate each face's Direct2D glyph cache. On a shared target, adding
+    // another face can change even two consecutive non-batched draws at 175%.
+    for (font, name) in FONTS.iter().enumerate() {
+        with_bitmap(768, 544, |c, pixels| {
+            let effective = if c.font_available(font) { font } else { 1 };
+            for dpi in [96u32, 120, 144, 168, 192] {
+                let scale = dpi as f32 / 96.;
+                c.pixel = 1. / scale;
+                unsafe {
+                    c.d2d.SetDpi(dpi as f32, dpi as f32);
+                }
                 for size in 10..=32 {
                     ws.settings.font_size = size;
                     c.set_font(font, size);
+                    assert_eq!(c.font_index(), effective, "{name}");
                     let cell = Layout::new(&ws, 960., 620., scale, c.font_width).panes[0].cell;
                     assert!(16. * cell.x * scale + 7. <= 768. && 6. * cell.y * scale + 3. <= 544.);
                     let paint = |batch: bool| {
@@ -139,9 +143,9 @@ fn batched_monospace_matches_individual_cells() {
                     }
                 }
             }
-        }
-        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
-    });
+        });
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
 #[test]

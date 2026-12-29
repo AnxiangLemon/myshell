@@ -1,13 +1,13 @@
 //! Coordinates are device-independent pixels. Snap the terminal cell size to
 //! physical pixels so scrolling never shifts a glyph by a fractional pixel.
 use crate::terminal::Size;
-use crate::workspace::{Axis, Id, Node, Workspace};
+use crate::workspace::{Axis, Id, MIN_SIDEBAR_WIDTH, Node, Workspace};
 
-pub const HEADER: f32 = 42.;
-pub const FOOTER: f32 = 26.;
-pub const SIDE_FOOTER: f32 = 48.;
-pub const LIST_TOP: f32 = HEADER + 50.;
-pub const WINDOW_BUTTONS: f32 = 3. * 45.;
+pub const HEADER: f32 = 34.;
+pub const FOOTER: f32 = 24.;
+pub const SIDE_FOOTER: f32 = FOOTER;
+pub const LIST_TOP: f32 = HEADER + 6.;
+pub const WINDOW_BUTTONS: f32 = 3. * 46.;
 pub const RESIZE_BORDER: f32 = 5.;
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -124,7 +124,9 @@ pub struct Layout {
 
 impl Layout {
     pub fn sidebar_width(ws: &Workspace, width: f32) -> f32 {
-        ws.settings.sidebar_width.min((width - 390.).max(182.))
+        ws.settings
+            .sidebar_width
+            .min((width - 390.).max(MIN_SIDEBAR_WIDTH))
     }
 
     pub fn new(ws: &Workspace, width: f32, height: f32, scale: f32, font_width: f32) -> Self {
@@ -178,8 +180,8 @@ impl Layout {
         let snap = |x: f32| (x * self.scale).round() / self.scale;
         match node {
             Node::Leaf(pane) => {
-                let pad: f32 = if split { 12. } else { 20. };
-                let padded = area.inset(pad.min(area.w * 0.1), (pad * 0.75).min(area.h * 0.1));
+                let (pad_x, pad_y): (f32, f32) = if split { (9., 6.) } else { (12., 8.) };
+                let padded = area.inset(pad_x.min(area.w * 0.1), pad_y.min(area.h * 0.1));
                 let cols = (padded.w / cell.x).floor().clamp(2., 2048.) as u16;
                 let rows = (padded.h / cell.y).floor().clamp(1., 1024.) as u16;
                 let grid = rect(

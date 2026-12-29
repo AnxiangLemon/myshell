@@ -15,7 +15,10 @@ pub const HISTORY_LINES: &[usize] = &[500, 1000, 2500, DEFAULT_HISTORY, 10000, 2
 pub const BACKGROUND_MIB: &[usize] = &[0, 32, 64, 128, 256, 512];
 pub const MIN_FONT: u16 = 10;
 pub const MAX_FONT: u16 = 32;
-pub const FONTS: [&str; 2] = ["Cascadia Mono", "Consolas"];
+// Font indices are persisted in the workspace. Only append new families.
+pub const FONTS: [&str; 3] = ["Cascadia Mono", "Consolas", "Cascadia Code"];
+pub const MIN_SIDEBAR_WIDTH: f32 = 180.;
+pub const MAX_SIDEBAR_WIDTH: f32 = 420.;
 
 /// Step in visual order without collecting all items. With no current item,
 /// start at the nearest end. Otherwise wrap when stepping past the last item.
@@ -91,7 +94,7 @@ impl Default for Settings {
             font_size: 15,
             font: 0,
             sidebar: true,
-            sidebar_width: 248.,
+            sidebar_width: 216.,
             history_lines: DEFAULT_HISTORY,
             background_mib: 0,
             // Keep idle workspaces small even after extended redraws. Heavy
@@ -304,7 +307,10 @@ impl Workspace {
         self.settings.shell.validate()?;
         self.settings.font = self.settings.font.min(FONTS.len() - 1);
         self.settings.font_size = self.settings.font_size.clamp(MIN_FONT, MAX_FONT);
-        self.settings.sidebar_width = self.settings.sidebar_width.clamp(190., 460.);
+        self.settings.sidebar_width = self
+            .settings
+            .sidebar_width
+            .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
         if !HISTORY_LINES.contains(&self.settings.history_lines) {
             self.settings.history_lines = DEFAULT_HISTORY;
         }

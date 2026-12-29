@@ -21,6 +21,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# Logical coordinates for the 960 × 620 test window, scaled by Client.mouse.
+FIRST_GROUP_Y = 40 + 26 // 2
+FIRST_TAB_Y = 40 + 26 + 30 // 2
+SIDEBAR_WIDTH = 216
 USER = ct.WinDLL("user32", use_last_error=True)
 USER.SetProcessDpiAwarenessContext(ct.c_void_p(-4))
 ENUM = ct.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -198,7 +202,7 @@ class Client:
         self.key(13)
 
     def search_sessions(self):
-        self.right_click(55, 109)  # first group
+        self.right_click(55, FIRST_GROUP_Y)
         self.menu_item(2)
 
     def check_frame(self):
@@ -210,7 +214,7 @@ class Client:
         if sys.getwindowsversion().build >= 22000:
             value = ct.c_int()
             hr = DWM.DwmGetWindowAttribute(self.hwnd, 33, ct.byref(value), ct.sizeof(value))
-            assert hr == 0 and value.value == 3, (hr, value.value)  # DWMWCP_ROUNDSMALL
+            assert hr == 0 and value.value == 2, (hr, value.value)  # DWMWCP_ROUND
 
     def drag(self, x, y, end_x, end_y):
         self.mouse(x, y, 0x201, 1)
@@ -256,13 +260,14 @@ def verify_fresh(exe, data):
         assert initial["active"] == tabs[0]["id"]
         assert len(shell_processes(child.proc.pid)) == 1
         child.check_frame()
-        child.click(55, 109)  # collapse the first group
-        child.click(218, 66)  # new group
+        assert initial["settings"]["sidebar_width"] == SIDEBAR_WIDTH
+        child.click(55, FIRST_GROUP_Y)  # collapse the first group
+        child.click(141, 17)  # new group
         child.enter("本地项目")
         wait_for("create group", lambda: len(snapshot(data)["groups"]) == 2)
         child.key(0x71)
         child.enter("开发窗口")
-        child.drag(90, 190, 90, 109)  # drop on collapsed first group
+        child.drag(90, FIRST_TAB_Y + 26 + 6, 90, FIRST_GROUP_Y)  # drop on collapsed first group
         wait_for("move tab", lambda: len(snapshot(data)["groups"][0]["tabs"]) == len(tabs) + 1)
     finally:
         child.close()
@@ -335,8 +340,9 @@ def verify(exe, data):
         child.right_click(505, 445)  # empty row, independent of prompt and link menu entries
         child.menu_item(7)  # split right
         child.key(13)  # same shell
-        child.drag(604, 210, 660, 210)
-        child.click(49, 593)  # settings
+        divider = (SIDEBAR_WIDTH + 960) // 2
+        child.drag(divider, 210, divider + 60, 210)
+        child.click(40, 608)  # settings
         child.click(290, 150)  # light
         child.click(600, 268)  # choose the last light theme, Linen
         child.key(0x23)  # End
@@ -402,7 +408,7 @@ def verify(exe, data):
         assert restored["groups"] == saved["groups"]
         assert restored["settings"] == settings
         print("PASS: forced restart, system mode, dark/light presets, accent, ANSI, contrast, font, history, rendering, size, focus, split and cwd")
-        child.click(102, 202)  # second tab
+        child.click(102, FIRST_TAB_Y + 30)  # second tab
         assert shells(child.proc.pid) == 3
         child.enter("echo switched>second.txt")
         wait_for("second tab in its original cwd", (cwd / "second.txt").is_file)

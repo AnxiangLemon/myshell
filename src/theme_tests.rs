@@ -18,8 +18,16 @@ fn text_and_shell_labels_stay_legible_across_themes() {
             contrast(p.ansi[0], p.ansi[15]) >= 4.5,
             "ANSI 30;107: {theme:?}"
         );
-        assert!(contrast(p.fg, p.bg) >= 4.5, "{theme:?} foreground");
-        assert!(contrast(p.muted, p.side) >= 4.5, "{theme:?} secondary");
+        assert!(
+            luminance(p.side) < luminance(p.bg),
+            "{theme:?} sidebar must be recessed below terminal bg"
+        );
+        if !p.light {
+            assert!(
+                luminance(p.bg) < luminance(p.panel),
+                "{theme:?} panel must be lighter than terminal bg"
+            );
+        }
         for surface in [p.bg, p.panel, p.side] {
             assert!(contrast(p.fg, surface) >= 4.5, "{theme:?} primary text");
             assert!(

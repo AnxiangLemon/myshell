@@ -2,6 +2,19 @@ use super::*;
 use crate::shell::Shell;
 
 #[test]
+fn sidebar_preserves_saved_width_with_room_for_the_terminal() {
+    let mut ws = Workspace::new(Shell::Cmd);
+    assert_eq!(ws.settings.sidebar_width, 216.);
+    for (saved, expected) in [(100., 180.), (248., 248.), (460., 420.)] {
+        ws.settings.sidebar_width = saved;
+        ws.validate().unwrap();
+        assert_eq!(Layout::sidebar_width(&ws, 960.), expected);
+        assert_eq!(Layout::sidebar_width(&ws, 680.), expected.min(290.));
+        assert_eq!(Layout::sidebar_width(&ws, 560.), 180.);
+    }
+}
+
+#[test]
 fn high_dpi_grid_hit_testing_and_visible_split_layout() {
     let mut ws = Workspace::new(Shell::Cmd);
     let hidden = ws.current().focus;
@@ -44,7 +57,7 @@ fn compact_grid_keeps_half_blocks_aligned_at_150_percent() {
     let layout = Layout::new(&ws, 1331. / 1.5, 1534. / 1.5, 1.5, 7.6);
     let size = layout.panes[0].size;
     assert_eq!((size.cell_width, size.cell_height), (11, 20));
-    assert_eq!((size.cols, size.rows), (115, 69));
+    assert_eq!((size.cols, size.rows), (117, 71));
 }
 
 #[test]

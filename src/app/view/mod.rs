@@ -113,8 +113,8 @@ impl View<'_> {
         let area = rect(side, 0., w - side, HEADER);
         self.hit(area, A::Caption);
         c.fill(area, p.bg);
-        c.horizontal(side, HEADER - c.pixel, area.w, mix(p.bg, p.border, 74));
         let controls = w - WINDOW_BUTTONS;
+        let button_width = WINDOW_BUTTONS / 3.;
         for (i, (icon, action)) in [
             (I::Minus, A::Minimize),
             (
@@ -130,13 +130,13 @@ impl View<'_> {
         .into_iter()
         .enumerate()
         {
-            let r = rect(controls + i as f32 * 45., 0., 45., HEADER - c.pixel);
+            let r = rect(controls + i as f32 * button_width, 0., button_width, HEADER);
             let over = self.hit(r, action);
             if over {
                 c.fill(
                     r,
                     if action == A::Quit {
-                        0xcd3544
+                        0xc42b1c
                     } else {
                         p.hover()
                     },
@@ -145,17 +145,19 @@ impl View<'_> {
             c.icon(
                 r,
                 icon,
-                14.,
+                20.,
                 if action == A::Quit && over {
                     0xffffff
-                } else {
+                } else if over {
                     p.fg
+                } else {
+                    p.muted
                 },
             );
         }
         if side == 0. {
             self.button(
-                rect(9., (HEADER - 30.) / 2., 30., 30.),
+                rect(9., (HEADER - 28.) / 2., 30., 28.),
                 I::Sidebar,
                 A::Sidebar,
             );
@@ -165,7 +167,13 @@ impl View<'_> {
         if title.w >= 80.
             && let Some(name) = self.app.ws.tab_title(self.app.ws.active)
         {
-            c.center(title, &name, 13, p.muted);
+            let width = c.measure_mono(&name, 12).ceil().min(title.w);
+            c.monospace(
+                title.center(width, title.h),
+                &name,
+                12,
+                mix(p.bg, p.muted, 78),
+            );
         }
     }
 
@@ -221,8 +229,11 @@ impl View<'_> {
                     self.hit(bar.track, A::Scroll(pane.id));
                 }
             }
-            if multiple && active {
-                c.fill(area.at(0., 0., area.w, 2.), p.accent_on(p.paper));
+            // Composite after the pane bitmap so changing focus never bakes
+            // the shade into cached terminal content.
+            if multiple && !active {
+                let (shade, opacity) = if p.light { (0, 0.045) } else { (p.side, 0.22) };
+                c.translucent(area, 0., shade, opacity);
             }
             let error = session
                 .and_then(|s| match &s.status {
@@ -258,91 +269,125 @@ impl View<'_> {
                 Axis::Down => c.horizontal(d.line.x, m.y, d.line.w, tint),
             }
         }
+        self.footer();
+    }
+
+    fn footer(&mut self) {
+        let (c, p, app) = (self.c, self.p, self.app);
+        let l = &app.layout;
         let left = app.sidebar_list().w;
         let r = rect(left, l.height - FOOTER, l.width - left, FOOTER);
-        c.fill(r, p.bg);
+        c.fill(r, p.side);
         c.horizontal(r.x, r.y, r.w, p.border);
         if let Some(location) = &app.navigation.hover {
             self.link_status(r, &location.link.target);
             return;
         }
-        let cwd = app.dir();
-        let (label, measured) = tail(c, &cwd, (r.w - 52.).max(0.), 14);
-        let width = (measured + 34.).min(r.w - 20.);
-        if width > 34. {
-            let path = r.at(10., 1., width, r.h - 2.);
-            let over = self.hit(
-                path.intersect(r.at(0., 0., r.w, r.h - RESIZE_BORDER)),
-                A::OpenDirectory,
-            );
-            if over {
-                c.rounded(path, 5., p.hover());
-            }
-            let ink = if over {
-                p.accent_on(p.hover())
-            } else {
-                p.muted
-            };
-            c.icon(path.at(4., 0., 17., path.h), I::Folder, 16., ink);
-            c.text(path.at(26., 0., width - 28., path.h), &label, 14, ink);
+        let r = r.inset(12., 0.);
+        let Some(index) = l.panes.iter().position(|pane| pane.id == app.active()) else {
+            return;
+        };
+        let size = l.panes[index].size;
+        let mut grid = format!("{}×{}", size.cols, size.rows);
+        if l.panes.len() > 1 {
+            grid = format!("{}/{} · {grid}", index + 1, l.panes.len());
         }
+        let measure = |s: &str| c.measure_mono(s, 12);
+        let width = measure(&grid).ceil();
+        let status = r.at(r.w - width, 0., width, r.h);
+        c.monospace(status, &grid, 12, mix(p.side, p.muted, 78));
+
+        // Keep room for the path even with a very long WSL distribution name.
+        let shell: Cow<'_, str> = match &app.ws.current().current().shell {
+            Shell::Pwsh => "pwsh".into(),
+            Shell::PowerShell51 => "powershell".into(),
+            Shell::Cmd => "cmd".into(),
+            Shell::GitBash => "bash".into(),
+            Shell::Wsl(name) if name.is_empty() => "wsl".into(),
+            Shell::Wsl(name) => {
+                let (name, _) = fit_tail(name, (r.w - width) / 2. - measure("wsl:"), measure);
+                format!("wsl:{name}").into()
+            }
+        };
+        let shell_width = measure(&shell).ceil();
+        c.monospace(
+            r.at(0., 0., shell_width, r.h),
+            &shell,
+            12,
+            p.accent_on(p.side),
+        );
+        let separator = r.at(shell_width + 8., 0., measure("·").ceil(), r.h);
+        c.monospace(separator, "·", 12, p.muted);
+
+        let x = separator.right() + 4.;
+        let available = status.x - x - 12.;
+        let cwd = app.dir();
+        let (label, measured) = fit_tail(&cwd, available - 8., measure);
+        let path = rect(x, r.y + 2., (measured.ceil() + 8.).min(available), r.h - 4.);
+        let over = self.hit(
+            path.intersect(r.at(0., 0., r.w, r.h - RESIZE_BORDER)),
+            A::OpenDirectory,
+        );
+        if over {
+            c.rounded(path, 4., p.hover());
+        }
+        c.monospace(
+            path.inset(4., 0.),
+            &label,
+            12,
+            if over { p.fg } else { p.muted },
+        );
     }
 
     // In-place feedback leaves adjacent lines and other panes unobscured.
     fn link_status(&self, r: Rect, target: &crate::links::Target) {
         use crate::links::Target;
         let (c, p) = (self.c, self.p);
-        let (icon, action) = match target {
-            Target::Web(_) => (I::External, "Ctrl + 左键打开网页"),
-            Target::Path(_) => (I::Folder, "Ctrl + 左键定位路径"),
-            Target::Socket(_) => (I::Copy, "Ctrl + 左键复制 WebSocket 地址"),
+        let (icon, hint) = match target {
+            Target::Web(_) => (I::External, "Ctrl+左键打开网页 · Ctrl+右键复制"),
+            Target::Path(_) => (I::Folder, "Ctrl+左键定位路径 · Ctrl+右键复制"),
+            Target::Socket(_) => (I::Copy, "Ctrl+左键复制 WebSocket 地址"),
         };
-        let hint = if r.w >= 520. && !matches!(target, Target::Socket(_)) {
-            format!("{action}     ·     Ctrl + 右键复制")
-        } else {
-            action.to_owned()
-        };
-        let width = c.measure(&hint, 12);
-        let reserved = if r.w - width >= 220. {
-            c.right(
-                r.at(r.w - width - 22., 0., width + 5., r.h),
-                &hint,
-                12,
-                p.muted,
-            );
-            width + 22.
+        let width = c.measure_mono(hint, 12).ceil();
+        let reserved = if r.w - width >= 160. {
+            c.monospace(r.at(r.w - width - 12., 0., width, r.h), hint, 12, p.muted);
+            width + 12.
         } else {
             0.
         };
-        c.icon(r.at(12., 0., 18., r.h), icon, 15., p.accent_on(p.bg));
+        c.icon(r.at(12., 0., 18., r.h), icon, 15., p.accent_on(p.side));
         let label = r.at(36., 0., r.w - reserved - 50., r.h);
         // Keep the filename visible on narrow panes. For URLs the scheme
         // and host at the beginning are the important part.
         let text = match target {
-            Target::Path(path) => tail(c, path, label.w, 12).0,
+            Target::Path(path) => fit_tail(path, label.w, |s| c.measure_mono(s, 12)).0,
             _ => Cow::Borrowed(target.text()),
         };
-        c.text(label, &text, 12, p.fg);
+        c.monospace(label, &text, 12, p.fg);
     }
 }
 
 fn tail<'a>(c: &Canvas, s: &'a str, width: f32, size: u16) -> (Cow<'a, str>, f32) {
-    let measured = c.measure(s, size);
+    fit_tail(s, width, |s| c.measure(s, size))
+}
+
+fn fit_tail(s: &str, width: f32, measure: impl Fn(&str) -> f32) -> (Cow<'_, str>, f32) {
+    let measured = measure(s);
     if measured <= width {
         return (Cow::Borrowed(s), measured);
     }
     let mut lo = 0;
     let mut hi = s.len();
-    let available = width - c.measure("…", size);
+    let available = width - measure("…");
     while lo < hi {
         let mid = s.floor_char_boundary((hi + lo) / 2);
-        if c.measure(&s[mid..], size) > available {
+        if measure(&s[mid..]) > available {
             lo = s.ceil_char_boundary(mid + 1);
         } else {
             hi = mid;
         }
     }
     let label = format!("…{}", &s[lo..]);
-    let measured = c.measure(&label, size);
+    let measured = measure(&label);
     (Cow::Owned(label), measured)
 }

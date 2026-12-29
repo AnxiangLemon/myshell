@@ -9,11 +9,15 @@ fn scrollbar_maps_split_panes_from_first_to_last_line() {
     let mut ws = Workspace::new(Shell::Cmd);
     ws.split(Axis::Right, None);
     ws.split(Axis::Down, None);
-    for pane in Layout::new(&ws, 860., 580., 1.25, 8.75).panes {
+    let fractional = Layout::new(&ws, 860., 580., 1.25, 8.75);
+    // An exact fit leaves only 4 DIP between the last column and resize border.
+    let tight = Layout::new(&ws, 936., 620., 1., 9.);
+    for pane in fractional.panes.into_iter().chain(tight.panes) {
         assert!(ScrollBar::new(pane, 0, 0).is_none());
         for history in [1, 24, 5000] {
             for offset in [0, history / 2, history] {
                 let bar = ScrollBar::new(pane, history, offset).unwrap();
+                assert!(bar.track.w > 0.);
                 assert!(bar.track.x >= pane.grid.right());
                 assert!(bar.track.right() <= pane.bounds.right() - RESIZE_BORDER);
                 assert_eq!(bar.target(bar.thumb.y), offset);

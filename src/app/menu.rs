@@ -166,8 +166,9 @@ impl App {
             List::Font => FONTS
                 .iter()
                 .enumerate()
+                .filter(|(i, _)| self.canvas.font_available(*i))
                 .map(|(i, f)| {
-                    Entry::new(I::Terminal, *f, A::Font(i)).selected(i == self.ws.settings.font)
+                    Entry::new(I::Terminal, *f, A::Font(i)).selected(i == self.canvas.font_index())
                 })
                 .collect(),
             List::History => HISTORY_LINES

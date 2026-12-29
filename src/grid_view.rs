@@ -51,7 +51,10 @@ impl ScrollBar {
         // Keep the entire drag target inside the window resize border and
         // use the pane's existing right padding so the grid doesn't reflow.
         let right = area.right() - RESIZE_BORDER;
-        let width = (right - pane.grid.right()).clamp(6., 12.);
+        let width = (right - pane.grid.right()).min(12.);
+        if width < 1. {
+            return None;
+        }
         let track = rect(right - width, area.y + 4., width, area.h - 8.);
         let rows = pane.size.rows as f32;
         let h = (track.h * rows / (rows + history as f32)).max(28_f32.min(track.h / 2.));

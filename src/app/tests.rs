@@ -100,15 +100,20 @@ fn all_themes_draw_after_minimize_and_resize_without_restarting_the_session() {
         let data = pixels(&app);
         let sample = |x: usize, y: usize| data[y * 960 + x] & 0xffffff;
         let palette = theme.palette();
+        let new = app.scene.locate(Action::New(app.group())).unwrap();
         assert_eq!(sample(3, 289), palette.side);
         assert_eq!(sample(910, 510), palette.bg);
+        assert_eq!(sample(500, 33), palette.bg);
+        assert_eq!(sample(3, 596), palette.border);
+        assert_eq!(sample(500, 596), palette.border);
+        assert_eq!(sample(500, 618), palette.side);
         assert_eq!(
-            sample(138, 66),
+            sample(new.right() as usize - 5, new.mid().y as usize),
             crate::theme::mix(palette.side, palette.fg, 5)
         );
         assert_eq!(app.active(), id);
         assert_eq!(app.sessions.len(), 1);
-        assert_eq!(app.hit(pt(138., 66.)), Action::New(app.group()));
+        assert_eq!(app.hit(new.mid()), Action::New(app.group()));
     }
     app.perform(Action::Settings);
     app.paint();
@@ -198,6 +203,13 @@ fn compact_palette_picker_previews_cancel_scroll_and_ansi_edits() {
     let mods = Mods::default();
     let id = app.active();
     let start = app.ws.settings.appearance.clone();
+    app.paint();
+    let trigger = app.scene.locate(Action::Open(List::Themes(false))).unwrap();
+    click_output(&mut app, trigger.mid(), mods);
+    let menu = app.scene.locate(Action::Block).unwrap();
+    assert!(menu.y >= 8. && menu.bottom() <= app.sidebar_list().bottom() - 8.);
+    assert_eq!(app.hit(trigger.mid()), Action::CloseMenu);
+    app.dismiss();
     app.paint();
     app.act(Action::Open(List::Shells(Choice::New(app.group()))));
     let shortcut = app.menu.as_ref().unwrap().items.last().unwrap().action;
@@ -480,8 +492,9 @@ fn minimal_header_preserves_shortcuts_and_collapsed_sidebar() {
         ..ctrl
     };
     app.paint();
-    assert_eq!(app.hit(pt(719., 24.)), Action::Caption);
-    assert_eq!(app.hit(pt(55., 109.)), Action::ToggleGroup(app.group()));
+    assert_eq!(app.hit(pt(719., 17.)), Action::Caption);
+    assert_eq!(app.hit(pt(168., 17.)), Action::Caption);
+    assert_eq!(app.hit(pt(55., 53.)), Action::ToggleGroup(app.group()));
     assert!(app.scene.locate(Action::OpenDirectory).is_some());
     assert!(app.scene.locate(Action::Edit(Field::NewGroup)).is_some());
     for hidden in [
@@ -496,7 +509,7 @@ fn minimal_header_preserves_shortcuts_and_collapsed_sidebar() {
     }
     assert!(app.key(VK_P, ctrl));
     app.paint();
-    assert_eq!(app.hit(pt(55., 66.)), Action::Text);
+    assert_eq!(app.hit(pt(55., 17.)), Action::Text);
     assert!(app.key(VK_ESCAPE, none));
     assert!(app.key(VK_F, ctrl));
     app.paint();
@@ -511,7 +524,7 @@ fn minimal_header_preserves_shortcuts_and_collapsed_sidebar() {
             app.character(ch, false);
         }
         app.paint();
-        assert_eq!(app.hit(pt(55., 66.)), Action::Text);
+        assert_eq!(app.hit(pt(55., 17.)), Action::Text);
         let directory = app.scene.locate(Action::OpenDirectory).unwrap();
         assert!(directory.x >= app.sidebar_list().w);
         assert_eq!(app.hit(directory.mid()), Action::OpenDirectory);
@@ -957,8 +970,11 @@ fn ctrl_click_uses_real_urls_and_keeps_selection_drag_cancel_and_copy_menu() {
     );
     let highlighted = pixels(&app);
     assert_ne!(normal, highlighted);
+    assert!(app.scene.locate(Action::OpenDirectory).is_none());
     app.modifiers(plain);
+    app.paint();
     assert!(app.navigation.hover.is_none());
+    assert!(app.scene.locate(Action::OpenDirectory).is_some());
     click_output(&mut app, at, plain);
     assert!(app.web_target.is_none());
     for (pos, url) in [(at, first), (right, second)] {
@@ -1771,8 +1787,56 @@ fn quit_list_scrolls_in_sidebar_order_and_enter_jumps_to_the_selected_task() {
 }
 
 #[test]
+fn split_shading_and_footer_follow_focus_in_both_theme_modes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let win = Window::hidden();
+    let mut ws = Workspace::new(Shell::Cmd);
+    assert!(ws.split(Axis::Right, None));
+    let mut app = App::new(
+        win.0 as isize,
+        Store::open(tmp.path().into()).unwrap(),
+        ws,
+        vec![Shell::Cmd],
+        (960, 620, 96),
+    )
+    .unwrap();
+    let panes = [app.layout.panes[0], app.layout.panes[1]];
+    for theme in [Theme::Ayu, Theme::Linen] {
+        app.act(Action::Theme(theme));
+        let p = theme.palette();
+        let mut previous = None;
+        for pane in panes {
+            app.act(Action::Focus(pane.id));
+            app.paint();
+            let data = pixels(&app);
+            for other in panes {
+                // Sample the top and bottom padding, outside the character grid.
+                let x = other.bounds.mid().x as usize;
+                let top = data[other.bounds.y as usize * 960 + x] & 0xffffff;
+                let bottom = data[(other.bounds.bottom() as usize - 2) * 960 + x] & 0xffffff;
+                assert_eq!(top, bottom);
+                if other.id == pane.id {
+                    assert_eq!(top, p.paper);
+                } else {
+                    assert!(top < p.paper);
+                }
+            }
+            // Both grids have the same dimensions. Only the pane index changes.
+            let top = (app.layout.height - crate::layout::FOOTER) as usize + 1;
+            let status: Vec<_> = data.as_chunks::<960>().0[top..]
+                .iter()
+                .flat_map(|row| row[840..].iter().copied())
+                .collect();
+            assert!(previous.as_ref() != Some(&status));
+            previous = Some(status);
+        }
+    }
+    app.shutdown();
+}
+
+#[test]
 fn directory_moves_with_the_footer_and_keeps_the_full_click_target() {
-    use crate::layout::{FOOTER, HEADER};
+    use crate::layout::{FOOTER, HEADER, RESIZE_BORDER};
 
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("很长的项目目录".repeat(5));
@@ -1798,9 +1862,22 @@ fn directory_moves_with_the_footer_and_keeps_the_full_click_target() {
             app.paint();
             let l = &app.layout;
             let path = app.scene.locate(Action::OpenDirectory).unwrap();
-            assert!(path.y >= l.height - FOOTER && path.bottom() <= l.height);
-            assert!(path.x >= l.side && path.right() <= l.width);
+            assert!(path.y >= l.height - FOOTER && path.bottom() <= l.height - RESIZE_BORDER);
+            let size = l.panes[0].size;
+            let grid = format!("{}×{}", size.cols, size.rows);
+            let status_x = l.width - 12. - app.canvas.measure_mono(&grid, 12).ceil();
+            assert!(path.x > l.side && path.right() < status_x);
             assert_eq!(app.hit(path.mid()), Action::OpenDirectory);
+            // Even the long CJK path must leave the grid dimensions visible.
+            let data = pixels(&app);
+            let left = (status_x * app.scale()).floor() as usize;
+            let top = ((l.height - FOOTER + 3.) * app.scale()) as usize;
+            let stride = w as usize;
+            assert!((top..h as usize - 3).any(|y| {
+                data[y * stride + left..(y + 1) * stride - 8]
+                    .iter()
+                    .any(|&pixel| pixel & 0xffffff != app.palette.side)
+            }));
             assert!(app.scene.locate(replace).is_none());
             for action in [
                 Action::Sidebar,
@@ -1810,6 +1887,9 @@ fn directory_moves_with_the_footer_and_keeps_the_full_click_target() {
             ] {
                 let button = app.scene.locate(action).unwrap();
                 assert!(button.bottom() <= HEADER);
+                if action != Action::Sidebar {
+                    assert_eq!((button.w, button.h), (46., HEADER));
+                }
                 assert_eq!(app.hit(button.mid()), action);
             }
             let caption = app.scene.locate(Action::Minimize).unwrap().x - 30.;
@@ -1819,23 +1899,10 @@ fn directory_moves_with_the_footer_and_keeps_the_full_click_target() {
             assert_eq!(resolved_click(&mut app), folder);
         }
     }
-    // The real temp path above can extend into the rightmost pixels on CI.
-    // Use a short label for the separate check that no columns × rows remain.
     app.leave();
-    let Node::Leaf(pane) = &mut app.ws.current_mut().root else {
-        panic!("expected an unsplit test tab");
-    };
-    pane.cwd = r"C:\work".into();
     app.paint();
     let data = pixels(&app);
-    let (width, height, _) = app.pixels;
-    let (w, h) = (width as usize, height as usize);
-    let path = app.scene.locate(Action::OpenDirectory).unwrap();
-    assert!(path.right() * app.scale() < (w - 140) as f32);
-    for y in h - (FOOTER * app.scale()) as usize + 4..h - 4 {
-        let strip = &data[y * w + w - 140..y * w + w - 12];
-        assert!(strip.iter().all(|&pixel| pixel == strip[0]));
-    }
+    let w = app.pixels.0 as usize;
     // The collapsed header leaves the space beside the sidebar button blank.
     let toggle = app.scene.locate(Action::Sidebar).unwrap();
     let x = (toggle.right() * app.scale()).ceil() as usize;
@@ -1858,7 +1925,7 @@ fn directory_moves_with_the_footer_and_keeps_the_full_click_target() {
 }
 
 #[test]
-fn compact_tab_labels_hide_shell_names_and_support_drag_and_rename() {
+fn compact_tabs_distinguish_shell_icons_and_preserve_titles_drag_and_rename() {
     let tmp = tempfile::tempdir().unwrap();
     let win = Window::hidden();
     let mut ws = Workspace::new(Shell::Cmd);
@@ -1880,31 +1947,33 @@ fn compact_tab_labels_hide_shell_names_and_support_drag_and_rename() {
     app.paint();
     let a = app.scene.locate(Action::Activate(first)).unwrap();
     let b = app.scene.locate(Action::Activate(second)).unwrap();
-    assert!(a.h <= 36. && a.bottom() <= b.y);
+    assert_eq!(b.y - a.y, 30.);
+    assert!(a.bottom() <= b.y);
     assert_eq!(app.hit(a.mid()), Action::Activate(first));
     assert_eq!(app.hit(b.mid()), Action::Activate(second));
     let data = pixels(&app);
-    // The active fill extends to the left edge without an accent stripe.
     let active = app.scene.locate(Action::Activate(current)).unwrap();
     let edge = active.mid().y as usize * 960 + active.x as usize;
-    assert!(
-        data[edge + 1..edge + 12]
-            .iter()
-            .all(|&pixel| pixel & 0xffffff == app.palette.active())
+    assert_eq!(
+        data[edge + 2] & 0xffffff,
+        app.palette.accent_on(app.palette.active())
     );
-    // Inactive tabs with the same title should look identical across shells.
+    assert_eq!(data[edge + 6] & 0xffffff, app.palette.active());
+    // Shell identity belongs to the icon. Equal inactive titles stay identical.
     let label = |r: crate::layout::Rect| {
         (r.y as usize..r.bottom() as usize)
             .flat_map(|y| &data[y * 960 + r.x as usize..y * 960 + r.right() as usize])
             .map(|pixel| pixel & 0xffffff)
             .collect::<Vec<_>>()
     };
-    let first_label = label(a);
-    assert!(first_label.iter().any(|&color| color != app.palette.side));
-    assert!(
-        first_label == label(b),
-        "shell metadata leaked into tab text"
-    );
+    let icon = |r: crate::layout::Rect| label(r.at(8., 0., 18., r.h));
+    let title = |r: crate::layout::Rect| label(r.at(32., 0., r.w - 32., r.h));
+    for r in [a, b] {
+        assert!(icon(r).iter().any(|&color| color != app.palette.side));
+    }
+    assert!(icon(a) != icon(b));
+    assert!(title(a).iter().any(|&color| color != app.palette.side));
+    assert!(title(a) == title(b));
     let mods = crate::input::Mods::default();
     app.mouse_down(b.mid(), 0, false, mods);
     app.mouse_move(a.mid(), mods);
@@ -1918,7 +1987,7 @@ fn compact_tab_labels_hide_shell_names_and_support_drag_and_rename() {
 }
 
 #[test]
-fn split_task_dot_survives_unread_and_hover_then_clears_at_the_next_prompt() {
+fn split_task_dot_takes_priority_over_unread_and_returns_after_hover() {
     use std::time::{Duration, Instant};
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1937,17 +2006,21 @@ fn split_task_dot_survives_unread_and_hover_then_clears_at_the_next_prompt() {
     .unwrap();
     output_point(&mut app, id, "> ");
     let row = app.scene.locate(Action::Activate(tab)).unwrap();
-    let dots = |app: &App| {
-        let data = pixels(app);
-        let sample = |x: f32| data[row.mid().y as usize * 960 + x as usize] & 0xffffff;
-        (sample(row.x + 19.), sample(row.right() - 16.))
-    };
+    let offset = row.mid().y as usize * 960 + (row.right() - 13.) as usize;
+    let dot = |app: &App| pixels(app)[offset] & 0xffffff;
     let p = app.palette;
     let green = |surface| crate::theme::legible(p.ui[2], surface, 3.);
-    assert_eq!(dots(&app).0, p.active());
+    assert_eq!(dot(&app), p.active());
+    let data = pixels(&app);
+    let badge_x = (row.right() - 44.) as usize;
+    assert!((row.y as usize..row.bottom() as usize).any(|y| {
+        data[y * 960 + badge_x..y * 960 + badge_x + 22]
+            .iter()
+            .any(|&pixel| pixel & 0xffffff != p.active())
+    }));
     app.sessions[&id].type_input("set /p VALUE=WAIT-\rBUSY");
     output_point(&mut app, id, "WAIT-BUSY");
-    assert_eq!(dots(&app).0, green(p.active()));
+    assert_eq!(dot(&app), green(p.active()));
 
     app.perform(Action::New(app.group()));
     // Wait for actual background output before consuming its notification.
@@ -1970,17 +2043,20 @@ fn split_task_dot_survives_unread_and_hover_then_clears_at_the_next_prompt() {
     };
     app.sessions[&id].type_input("x");
     consume(&mut app, "WAIT-BUSYx");
-    assert_eq!(dots(&app), (green(p.side), p.accent_on(p.side)));
+    assert!(app.sessions[&id].unread);
+    assert_eq!(dot(&app), green(p.side));
     app.mouse_move(row.mid(), crate::input::Mods::default());
     app.paint();
-    assert_eq!(dots(&app).0, green(p.hover()));
+    assert_ne!(dot(&app), green(p.hover()));
     let close = app.scene.locate(Action::CloseTab(tab)).unwrap();
     assert_eq!(app.hit(close.mid()), Action::CloseTab(tab));
     app.leave();
+    app.paint();
+    assert_eq!(dot(&app), green(p.side));
 
     app.sessions[&id].type_input("\rrem IDLE");
     consume(&mut app, "rem IDLE");
-    assert_eq!(dots(&app), (p.side, p.accent_on(p.side)));
+    assert_eq!(dot(&app), p.accent_on(p.side));
     app.shutdown();
 }
 
@@ -2005,7 +2081,7 @@ fn sidebar_refreshes_after_a_background_child_exits_without_output() {
     let id = app.active();
     output_point(&mut app, id, "> ");
     let row = app.scene.locate(Action::Activate(tab)).unwrap();
-    let offset = row.mid().y as usize * 960 + (row.x + 19.) as usize;
+    let offset = row.mid().y as usize * 960 + (row.right() - 13.) as usize;
     let p = app.palette;
     app.session().unwrap().type_input(
         "start \"\" /b powershell.exe -NoProfile -NonInteractive -Command \"Start-Sleep -Seconds 2\"\r",

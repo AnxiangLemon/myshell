@@ -282,7 +282,39 @@ impl Canvas {
         }
     }
 
+    pub fn font_available(&self, font: usize) -> bool {
+        // Keep the original workspace choices stable. Additional families
+        // may not be installed on every machine running the portable build.
+        if font < 2 {
+            return true;
+        }
+        let family = wide(FONTS[font]);
+        let mut collection = None;
+        let mut exists = Default::default();
+        unsafe {
+            self.text
+                .GetSystemFontCollection(&mut collection, false)
+                .is_ok()
+                && collection.is_some_and(|fonts| {
+                    fonts
+                        .FindFamilyName(PCWSTR(family.as_ptr()), &mut 0, &mut exists)
+                        .is_ok()
+                })
+                && exists.as_bool()
+        }
+    }
+
+    pub fn font_index(&self) -> usize {
+        self.style.0
+    }
+
     pub fn set_font(&mut self, font: usize, size: u16) {
+        // Fall back to Consolas without overwriting the saved preference.
+        let font = if font != self.style.0 && !self.font_available(font) {
+            1
+        } else {
+            font
+        };
         if self.style != (font, size, self.pixel) {
             self.style = (font, size, self.pixel);
             *self.glyphs.get_mut() = GlyphCache::default();
@@ -517,7 +549,8 @@ impl Canvas {
                 Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
-            if style.mono.is_none() {
+            // Truncate UI labels (including URLs), never centered terminal cells.
+            if style.mono.is_none() || style.align == Align::Left {
                 let trim = DWRITE_TRIMMING {
                     granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                     ..Default::default()
@@ -666,8 +699,12 @@ impl Canvas {
     }
 
     pub fn mono_width(&self, size: u16) -> f32 {
+        self.measure_mono("0", size)
+    }
+
+    pub fn measure_mono(&self, text: &str, size: u16) -> f32 {
         self.measure_style(
-            "0",
+            text,
             Font {
                 size,
                 mono: Some(self.style.0),

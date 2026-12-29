@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUNDSMALL,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     DwmSetWindowAttribute,
 };
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -57,7 +57,7 @@ pub fn set_dark_mode(hwnd: isize, dark: bool) {
 fn configure_corners(hwnd: HWND) {
     // Keep the native shadow, snap behavior and square maximized windows.
     // A window region would disable DWM's own anti-aliased rounding.
-    let preference = DWMWCP_ROUNDSMALL;
+    let preference = DWMWCP_ROUND;
     let supported = unsafe {
         DwmSetWindowAttribute(
             hwnd,
@@ -88,7 +88,7 @@ fn clip_window_region(hwnd: HWND, width: u32, height: u32, dpi: u32, maximized: 
             SetWindowRgn(hwnd, null_mut(), 1);
             return;
         }
-        let diameter = (10 * dpi / 96) as i32;
+        let diameter = (16 * dpi / 96) as i32;
         let region = CreateRoundRectRgn(
             0,
             0,

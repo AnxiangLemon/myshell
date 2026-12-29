@@ -189,7 +189,7 @@ impl View<'_> {
         );
         self.dropdown(
             font.at(right, (row - 34.) / 2., controls - 136., 34.),
-            FONTS[s.font],
+            FONTS[c.font_index()],
             A::Open(List::Font),
         );
         let size = font.at(r.w - 126., (row - 34.) / 2., 126., 34.);
@@ -524,7 +524,7 @@ impl View<'_> {
         let y = if app.settings {
             menu.anchor.y - 84.
         } else {
-            menu.anchor.y - height - 43.
+            app.sidebar_list().bottom() - height - 8.
         };
         let r = rect(
             x.clamp(8., (screen.w - width - 8.).max(8.)),

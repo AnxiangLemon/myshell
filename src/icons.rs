@@ -63,6 +63,14 @@ impl Canvas {
                 self.dot(p(a, d), stroke / 2., tint);
             }
         };
+        // Keep the outer edges of the 10 × 10 caption symbols on device pixels.
+        let thin = k.max(self.pixel);
+        let snap = |v: f32| (v / self.pixel).round() * self.pixel;
+        let frame = || {
+            let side = snap(10. * k);
+            let r = area.center(side, side);
+            rect(snap(r.x), snap(r.y), side, side)
+        };
         match icon {
             Icon::External => {
                 path(&[(9., 4.), (4., 4.), (4., 16.), (16., 16.), (16., 11.)]);
@@ -170,10 +178,6 @@ impl Canvas {
                 dot(10., 10., 1.45);
                 dot(16.2, 10., 1.45);
             }
-            Icon::Close => {
-                line(4., 4., 16., 16.);
-                line(4., 16., 16., 4.);
-            }
             Icon::Check => path(&[(3., 10.), (8., 15.), (17., 5.)]),
             Icon::SplitRight | Icon::SplitDown => {
                 outline(1.5, 2.5, 17., 15., 2.);
@@ -247,11 +251,27 @@ impl Canvas {
                     dot(x, y, 1.45);
                 }
             }
-            Icon::Minus => line(3., 10., 17., 10.),
-            Icon::Maximize => outline(3., 3., 14., 14., 1.5),
+            Icon::Minus => {
+                let r = frame();
+                let y = snap(area.mid().y - thin / 2.);
+                self.fill(rect(r.x, y, r.w, thin), tint);
+            }
+            Icon::Maximize => self.outline(frame(), 0., tint, thin),
             Icon::Restore => {
-                outline(2., 6.5, 11.5, 11.5, 1.);
-                path(&[(6., 4.), (6., 2.), (18., 2.), (18., 14.), (15.5, 14.)]);
+                let r = frame();
+                let offset = snap(2. * k);
+                let side = r.w - offset;
+                self.outline(r.at(0., offset, side, side), 0., tint, thin);
+                // Draw only the visible edges of the rear window.
+                self.fill(r.at(offset, 0., side, thin), tint);
+                self.fill(r.at(r.w - thin, 0., thin, side), tint);
+                self.fill(r.at(offset, 0., thin, offset), tint);
+                self.fill(r.at(side, side - thin, offset, thin), tint);
+            }
+            Icon::Close => {
+                let r = frame().inset(thin / 2., thin / 2.);
+                self.line(pt(r.x, r.y), pt(r.right(), r.bottom()), tint, thin);
+                self.line(pt(r.x, r.bottom()), pt(r.right(), r.y), tint, thin);
             }
             Icon::Help => {
                 circle(10., 10., 8.);

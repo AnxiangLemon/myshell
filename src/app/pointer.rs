@@ -10,6 +10,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use super::*;
 use crate::input::{Mods, mouse_sequence};
 use crate::layout::{Divider, PaneRect};
+use crate::workspace::{MAX_SIDEBAR_WIDTH, MIN_SIDEBAR_WIDTH};
 
 fn moved(from: Pt, to: Pt) -> bool {
     (to.x - from.x).abs().max((to.y - from.y).abs()) > 4.
@@ -150,7 +151,7 @@ impl App {
                 }
             }
             Some(Drag::Side) => {
-                self.ws.settings.sidebar_width = p.x.clamp(190., 460.);
+                self.ws.settings.sidebar_width = p.x.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
                 self.relayout();
             }
             Some(Drag::Divider(divider)) => {
