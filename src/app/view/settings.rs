@@ -5,7 +5,7 @@ use alacritty_terminal::vte::ansi::{Color as Ansi, NamedColor};
 use super::*;
 use crate::cell_colors::CellColors;
 use crate::theme::{Contrast, Mode, Role, contrast};
-use crate::workspace::FONTS;
+use crate::workspace::{FONTS, MAX_OPACITY, MIN_OPACITY};
 
 mod about;
 mod ansi;
@@ -93,7 +93,7 @@ impl View<'_> {
 
     fn appearance(&mut self, r: Rect) {
         let (p, c, s) = (self.p, self.c, &self.app.ws.settings);
-        let hero = (r.h - 296.).clamp(112., 150.);
+        let hero = (r.h - 330.).clamp(112., 130.);
         let gap = 22.;
         let width = (r.w * 0.46).floor();
         let preview = r
@@ -102,7 +102,7 @@ impl View<'_> {
         self.mode_cards(r.at(0., 0., width, hero).inset(0., 13.));
         self.sample(preview);
 
-        let row = (r.h - hero) / 4.16;
+        let row = (r.h - hero) / 5.16;
         let controls = (r.w * 0.56).max(350.);
         let right = r.w - controls;
         let a = r.at(0., hero, r.w, row);
@@ -180,7 +180,7 @@ impl View<'_> {
         );
         self.contrast_switch(d.at(right, (row - 35.) / 2., controls, 35.));
 
-        let font = r.at(0., r.h - row, r.w, row);
+        let font = r.at(0., r.h - 2. * row, r.w, row);
         self.rule(font);
         self.caption(
             font.at(0., 0., right - 8., row),
@@ -200,6 +200,78 @@ impl View<'_> {
         c.center(
             size.at(32., 0., 62., 34.),
             &s.font_size.to_string(),
+            14,
+            p.fg,
+        );
+        self.wallpaper_controls(r.at(0., r.h - row, r.w, row), right);
+    }
+
+    fn wallpaper_controls(&mut self, r: Rect, right: f32) {
+        let (app, c, p) = (self.app, self.c, self.p);
+        let s = &app.ws.settings;
+        let path = std::path::Path::new(&s.background_image);
+        let loading = app.loading_wallpaper.is_some();
+        let configured = !s.background_image.is_empty();
+        let hint = if loading {
+            "正在加载图片…"
+        } else if configured && !c.has_wallpaper() {
+            "无法显示图片，请重新选择"
+        } else if configured {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("本地图片")
+        } else {
+            "支持本地 PNG、JPEG 和 BMP"
+        };
+        self.rule(r);
+        self.caption(r.at(0., 0., right - 10., r.h), "背景图片", hint);
+        let bar = r.at(right, (r.h - 34.) / 2., r.w - right, 34.);
+        let choose = bar.at(0., 0., bar.w - 218., bar.h);
+        let over = self.hit(choose, A::Pick(Pick::Wallpaper));
+        c.rounded(choose, 7., if over { p.hover() } else { p.bg });
+        c.outline(
+            choose,
+            7.,
+            if over { p.accent_on(p.bg) } else { p.border },
+            c.pixel,
+        );
+        c.icon(choose.at(9., 0., 16., bar.h), I::Folder, 16., p.muted);
+        c.text(
+            choose.at(33., 0., choose.w - 36., bar.h),
+            if configured {
+                "更换图片…"
+            } else {
+                "选择图片…"
+            },
+            13,
+            p.fg,
+        );
+        if !configured && !loading {
+            return;
+        }
+        let remove = bar.at(choose.w + 8., 0., 62., bar.h);
+        if self.hit(remove, A::ClearWallpaper) {
+            c.rounded(remove, 6., p.hover());
+        }
+        c.center(remove, "移除", 13, p.muted);
+        let opacity = bar.at(bar.w - 126., 0., 126., bar.h);
+        c.rounded(opacity, 7., p.bg);
+        c.outline(opacity, 7., p.border, c.pixel);
+        let value = s.background_opacity;
+        for (x, icon, delta, enabled) in [
+            (2., I::Minus, -5, value > MIN_OPACITY),
+            (94., I::Add, 5, value < MAX_OPACITY),
+        ] {
+            let button = opacity.at(x, 2., 30., 30.);
+            if enabled {
+                self.button(button, icon, A::WallpaperOpacity(delta));
+            } else {
+                c.icon(button, icon, 18., mix(p.bg, p.muted, 40));
+            }
+        }
+        c.center(
+            opacity.at(32., 0., 62., 34.),
+            &format!("{value}%"),
             14,
             p.fg,
         );
@@ -342,6 +414,10 @@ impl View<'_> {
         let overrides = Colors::default();
         let mut palette = CellColors::new(&p, &overrides, false);
         c.rounded(r, 9., p.paper);
+        c.draw_wallpaper(
+            r.inset(3., 3.),
+            f32::from(self.app.ws.settings.background_opacity) / 100.,
+        );
         c.outline(r, 9., mix(p.paper, p.muted, 32), c.pixel);
         c.clip(r.inset(6., 4.));
         let size = if r.w < 310. { 12 } else { 13 };

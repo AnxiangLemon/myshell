@@ -12,6 +12,23 @@ pub use presets::Theme;
 
 pub type Color = u32;
 
+impl Theme {
+    const FEATURED_DARK: [Self; 4] = [Self::Ayu, Self::GitHub, Self::Catppuccin, Self::Tokyo];
+
+    /// Show the same families in both modes. Keep a legacy selection visible
+    /// until the user replaces it, without migrating its saved color overrides.
+    pub fn choices(self) -> impl Iterator<Item = Self> {
+        let featured = if self.light() {
+            Self::FEATURED_DARK.map(Self::peer)
+        } else {
+            Self::FEATURED_DARK
+        };
+        featured
+            .into_iter()
+            .chain((!featured.contains(&self)).then_some(self))
+    }
+}
+
 pub const fn rgb(c: Color) -> Rgb {
     Rgb {
         r: (c >> 16) as u8,

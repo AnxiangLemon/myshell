@@ -35,9 +35,9 @@ fn wsl_other_writable_and_powershell_highlights_on_all_presets() {
             wsl,
             colors.resolve(Ansi::Indexed(4), Ansi::Indexed(2), Flags::empty(), ' ')
         );
-        if *t == Theme::Linen {
+        if *t == Theme::GitHub {
             eprintln!(
-                "Linen 34;42 => #{:06X} on #{:06X}, {:.3}:1",
+                "GitHub Dark 34;42 => #{:06X} on #{:06X}, {:.3}:1",
                 wsl.fg,
                 wsl.bg,
                 contrast(wsl.fg, wsl.bg)

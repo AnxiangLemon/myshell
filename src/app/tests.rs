@@ -137,6 +137,85 @@ fn all_themes_draw_after_minimize_and_resize_without_restarting_the_session() {
 }
 
 #[test]
+fn wallpaper_preview_replacement_restart_and_removal() {
+    use std::time::{Duration, Instant};
+    let wait = |app: &mut App| {
+        let start = Instant::now();
+        while app.loading_wallpaper.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+            app.on_timer(WALLPAPER);
+        }
+        app.paint();
+    };
+    let sample = |app: &App| pixels(app)[510 * 960 + 910] & 0xffffff;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("红色 背景.bmp");
+    // 1x1 24-bit BMP, solid red with one byte of row padding.
+    let mut bmp = [0u8; 58];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2] = bmp.len() as u8;
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 1;
+    bmp[22] = 1;
+    bmp[26] = 1;
+    bmp[28] = 24;
+    bmp[56] = 255;
+    std::fs::write(&path, bmp).unwrap();
+    let win = Window::hidden();
+    let open =
+        |store, ws| App::new(win.0 as isize, store, ws, vec![Shell::Cmd], (960, 620, 96)).unwrap();
+    let mut app = open(
+        Store::open(dir.path().into()).unwrap(),
+        Workspace::new(Shell::Cmd),
+    );
+    let paper = app.palette.paper;
+    app.act(Action::Settings);
+    app.paint();
+    let pick = Action::Pick(Pick::Wallpaper);
+    assert_eq!(app.hit(app.scene.locate(pick).unwrap().mid()), pick);
+    assert!(app.scene.locate(Action::ClearWallpaper).is_none());
+    app.picked(Pick::Wallpaper, path.clone());
+    wait(&mut app);
+    assert!(app.canvas.has_wallpaper());
+    assert_eq!(PathBuf::from(&app.ws.settings.background_image), path);
+    let plus = app.scene.locate(Action::WallpaperOpacity(5)).unwrap();
+    click_output(&mut app, plus.mid(), crate::input::Mods::default());
+    assert_eq!(app.ws.settings.background_opacity, 15);
+    app.dismiss();
+    let tinted = sample(&app);
+    assert!(tinted >> 16 > paper >> 16);
+    app.act(Action::WallpaperOpacity(-5));
+    assert!(sample(&app) >> 16 < tinted >> 16);
+    app.act(Action::WallpaperOpacity(5));
+    app.picked(Pick::Wallpaper, dir.path().join("missing.jpg"));
+    wait(&mut app);
+    assert_eq!(sample(&app), tinted);
+    assert_eq!(PathBuf::from(&app.ws.settings.background_image), path);
+    app.save().unwrap();
+    app.shutdown();
+    let mut store = Store::open(dir.path().into()).unwrap();
+    let (ws, _) = store.restore().unwrap().unwrap();
+    let mut app = open(store, ws);
+    wait(&mut app);
+    assert_eq!(app.ws.settings.background_opacity, 15);
+    assert_eq!(sample(&app), tinted);
+    app.act(Action::Settings);
+    app.paint();
+    let remove = app.scene.locate(Action::ClearWallpaper).unwrap();
+    app.picked(Pick::Wallpaper, path.clone());
+    click_output(&mut app, remove.mid(), crate::input::Mods::default());
+    app.on_timer(WALLPAPER);
+    app.dismiss();
+    assert!(app.loading_wallpaper.is_none() && !app.canvas.has_wallpaper());
+    assert!(app.ws.settings.background_image.is_empty());
+    assert_eq!(sample(&app), paper);
+    assert!(path.is_file());
+    app.shutdown();
+}
+
+#[test]
 fn truecolor_half_blocks_tile_without_seams_at_fractional_dpi() {
     let dir = tempfile::tempdir().unwrap();
     // The marker comes only from the file, never from the echoed command.
@@ -185,8 +264,8 @@ fn truecolor_half_blocks_tile_without_seams_at_fractional_dpi() {
 }
 
 #[test]
-fn compact_palette_picker_previews_cancel_scroll_and_ansi_edits() {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_END, VK_RETURN, VK_RIGHT};
+fn compact_palette_picker_previews_cancel_and_ansi_edits() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_END, VK_RETURN, VK_RIGHT};
 
     use crate::input::Mods;
     use crate::theme::Role;
@@ -240,15 +319,19 @@ fn compact_palette_picker_previews_cancel_scroll_and_ansi_edits() {
     app.mouse_move(first, mods);
     app.wheel(first, -120, mods);
     app.paint();
-    assert_eq!(app.hit(first), Action::Theme(Theme::Catppuccin));
+    assert_eq!(app.menu.as_ref().unwrap().items.len(), 4);
+    assert_eq!(app.hit(first), Action::Theme(Theme::Ayu));
+    app.key(VK_DOWN, mods);
+    assert_eq!(app.display_palette().name, Theme::GitHub.palette().name);
+    app.key(VK_DOWN, mods);
     assert_eq!(app.display_palette().name, Theme::Catppuccin.palette().name);
     app.key(VK_RIGHT, mods);
     app.paint();
     app.key(VK_END, mods);
-    assert_eq!(app.display_palette().name, Theme::Linen.palette().name);
+    assert_eq!(app.display_palette().name, Theme::TokyoDay.palette().name);
     assert_eq!(app.ws.settings.appearance, start);
     app.key(VK_RETURN, mods);
-    assert_eq!(app.current_theme(), Theme::Linen);
+    assert_eq!(app.current_theme(), Theme::TokyoDay);
     app.act(Action::Page(Page::Ansi));
     app.paint();
     for i in 0..16 {
@@ -263,7 +346,7 @@ fn compact_palette_picker_previews_cancel_scroll_and_ansi_edits() {
     app.dismiss();
     assert_eq!(
         app.display_palette().ansi[4],
-        Theme::Linen.palette().ansi[4]
+        Theme::TokyoDay.palette().ansi[4]
     );
     app.act(blue);
     app.editor.as_mut().unwrap().text.replace("bad-hex");
@@ -273,7 +356,7 @@ fn compact_palette_picker_previews_cancel_scroll_and_ansi_edits() {
     app.act(Action::Submit);
     assert_eq!(app.palette.ansi[4], 0x125799);
     app.act(Action::ResetAnsi);
-    assert_eq!(app.palette.ansi, Theme::Linen.palette().ansi);
+    assert_eq!(app.palette.ansi, Theme::TokyoDay.palette().ansi);
     assert_eq!(app.active(), id);
     assert_eq!(app.sessions.len(), 1);
 }

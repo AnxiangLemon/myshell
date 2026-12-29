@@ -19,6 +19,8 @@ pub const MAX_FONT: u16 = 32;
 pub const FONTS: [&str; 3] = ["Cascadia Mono", "Consolas", "Cascadia Code"];
 pub const MIN_SIDEBAR_WIDTH: f32 = 180.;
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.;
+pub const MIN_OPACITY: u8 = 5;
+pub const MAX_OPACITY: u8 = 30;
 
 /// Step in visual order without collecting all items. With no current item,
 /// start at the nearest end. Otherwise wrap when stepping past the last item.
@@ -79,6 +81,10 @@ pub struct Settings {
     pub font: usize,
     pub sidebar: bool,
     pub sidebar_width: f32,
+    /// Local path only. Decoded pixels never enter workspace snapshots.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub background_image: String,
+    pub background_opacity: u8,
     pub history_lines: usize,
     /// Combined scrollback cell budget for hidden panes. Zero preserves history.
     pub background_mib: usize,
@@ -95,6 +101,8 @@ impl Default for Settings {
             font: 0,
             sidebar: true,
             sidebar_width: 216.,
+            background_image: String::new(),
+            background_opacity: 10,
             history_lines: DEFAULT_HISTORY,
             background_mib: 0,
             // Keep idle workspaces small even after extended redraws. Heavy
@@ -311,6 +319,10 @@ impl Workspace {
             .settings
             .sidebar_width
             .clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH);
+        self.settings.background_opacity = self
+            .settings
+            .background_opacity
+            .clamp(MIN_OPACITY, MAX_OPACITY);
         if !HISTORY_LINES.contains(&self.settings.history_lines) {
             self.settings.history_lines = DEFAULT_HISTORY;
         }

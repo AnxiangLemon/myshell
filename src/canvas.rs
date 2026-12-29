@@ -18,6 +18,8 @@ use crate::theme::{Color, rgb};
 use crate::workspace::{FONTS, Id};
 
 mod ascii;
+mod wallpaper;
+pub use wallpaper::Wallpaper;
 
 #[cfg(test)]
 #[path = "canvas_tests.rs"]
@@ -165,6 +167,7 @@ pub struct Canvas {
     labels: RefCell<LabelCache>,
     glyphs: RefCell<GlyphCache>,
     ascii: OnceCell<Option<ascii::Typeface>>,
+    wallpaper: Option<ID2D1Bitmap>,
     pub panes: Option<RefCell<HashMap<Id, crate::grid_view::PaneImage>>>,
     style: (usize, u16, f32),
     pub pixel: f32,
@@ -255,6 +258,7 @@ impl Canvas {
                 labels: RefCell::default(),
                 glyphs: RefCell::default(),
                 ascii: OnceCell::new(),
+                wallpaper: None,
                 panes: cache.then(RefCell::default),
                 style: (0, 0, 0.),
                 pixel: 96. / dpi as f32,

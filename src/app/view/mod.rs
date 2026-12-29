@@ -182,6 +182,11 @@ impl View<'_> {
         let l = &app.layout;
         let focus = app.active();
         let multiple = l.panes.len() > 1;
+        if c.has_wallpaper() {
+            let body = rect(l.side, HEADER, l.width - l.side, l.height - HEADER - FOOTER);
+            c.fill(body, p.paper);
+            c.draw_wallpaper(body, f32::from(app.ws.settings.background_opacity) / 100.);
+        }
         if let Some(cache) = &c.panes {
             cache
                 .borrow_mut()

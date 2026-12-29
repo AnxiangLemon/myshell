@@ -16,7 +16,11 @@ fn with_target(test: impl FnOnce(&mut Canvas, &dyn Fn() -> Vec<u32>)) {
     with_bitmap(512, 384, test);
 }
 
-fn with_bitmap(width: i32, height: i32, test: impl FnOnce(&mut Canvas, &dyn Fn() -> Vec<u32>)) {
+pub(super) fn with_bitmap(
+    width: i32,
+    height: i32,
+    test: impl FnOnce(&mut Canvas, &dyn Fn() -> Vec<u32>),
+) {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,

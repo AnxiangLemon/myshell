@@ -1,7 +1,6 @@
 use super::*;
 use crate::action::Entry;
 use crate::icons::Icon;
-use crate::theme::Theme;
 use crate::workspace::{BACKGROUND_MIB, FONTS, HISTORY_LINES};
 
 pub(super) fn background_label(mib: usize) -> String {
@@ -185,15 +184,16 @@ impl App {
                         .selected(n == self.ws.settings.background_mib)
                 })
                 .collect(),
-            List::Themes(light) => Theme::ALL
-                .iter()
-                .copied()
-                .filter(|t| t.light() == light)
-                .map(|t| {
-                    Entry::new(I::Palette, t.palette().name, A::Theme(t))
-                        .selected(t == self.current_theme())
-                })
-                .collect(),
+            List::Themes(light) => {
+                let selected = self.ws.settings.appearance.for_light(light);
+                selected
+                    .choices()
+                    .map(|t| {
+                        Entry::new(I::Palette, t.palette().name, A::Theme(t))
+                            .selected(t == selected)
+                    })
+                    .collect()
+            }
         };
         if list == List::Terminal
             && let Some(location) = &self.navigation.menu

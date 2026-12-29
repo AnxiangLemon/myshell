@@ -7,14 +7,20 @@ fn legacy_workspaces_preserve_the_existing_history_default() {
     settings.remove("history_lines");
     settings.remove("background_mib");
     settings.remove("software_rendering");
+    settings.remove("background_image");
+    settings.remove("background_opacity");
     let mut ws: Workspace = serde_json::from_value(data).unwrap();
     ws.validate().unwrap();
     assert_eq!(ws.settings.history_lines, 5000);
     assert_eq!(ws.settings.background_mib, 0);
     assert!(ws.settings.software_rendering);
+    assert!(ws.settings.background_image.is_empty());
+    assert_eq!(ws.settings.background_opacity, 10);
+    ws.settings.background_opacity = u8::MAX;
     ws.settings.background_mib = usize::MAX;
     ws.settings.history_lines = usize::MAX;
     ws.validate().unwrap();
+    assert_eq!(ws.settings.background_opacity, MAX_OPACITY);
     assert_eq!(ws.settings.history_lines, 5000);
     assert_eq!(ws.settings.background_mib, 0);
 }

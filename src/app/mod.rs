@@ -9,7 +9,7 @@ use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::action::{Action, Choice, Confirm, Editor, Field, List, Menu, Page, TaskList, TaskRow};
-use crate::canvas::Canvas;
+use crate::canvas::{Canvas, Wallpaper};
 use crate::layout::{Layout, Pt, pt};
 use crate::platform::{self, Pick};
 use crate::pty::wide;
@@ -26,6 +26,7 @@ mod pointer;
 #[cfg(test)]
 mod tests;
 mod view;
+mod wallpaper;
 
 use pointer::Drag;
 use view::Scene;
@@ -40,6 +41,7 @@ const RESIZE: usize = 7;
 const HIDE_SCROLLBAR: usize = 8;
 const TASKS: usize = 9;
 const FIND: usize = 10;
+const WALLPAPER: usize = 11;
 const RESIZE_RELEASE_MS: u32 = 16;
 const FRAME_MS: u32 = 15;
 
@@ -54,6 +56,8 @@ pub struct App {
     workers: Vec<std::thread::JoinHandle<()>>,
     errors: HashMap<Id, String>,
     canvas: Canvas,
+    wallpaper: Option<Wallpaper>,
+    loading_wallpaper: Option<mpsc::Receiver<Result<(String, Wallpaper)>>>,
     pixels: (u32, u32, u32),
     sizing: bool,
     scroll_hint: Option<Id>,
@@ -116,6 +120,8 @@ impl App {
             workers: Vec::new(),
             errors: HashMap::new(),
             canvas,
+            wallpaper: None,
+            loading_wallpaper: None,
             pixels,
             sizing: false,
             scroll_hint: None,
@@ -155,6 +161,9 @@ impl App {
             folder_jobs: Arc::new(()),
         };
         app.relayout();
+        if !app.ws.settings.background_image.is_empty() {
+            app.load_wallpaper(PathBuf::from(&app.ws.settings.background_image));
+        }
         app.schedule_save();
         Ok(app)
     }
@@ -232,6 +241,7 @@ impl App {
                 return;
             }
             TOAST => self.toast = None,
+            WALLPAPER => self.poll_wallpaper(),
             FIND => {
                 if self
                     .editor
@@ -382,7 +392,7 @@ impl App {
             && let Ok(canvas) =
                 Canvas::new(self.hwnd, self.pixels, self.ws.settings.software_rendering)
         {
-            self.canvas = canvas;
+            self.restore_canvas(canvas);
         }
         self.relayout();
         self.invalidate();
@@ -475,6 +485,7 @@ impl App {
         let scale = dpi as f32 / 96.;
         self.canvas
             .set_font(self.ws.settings.font, self.ws.settings.font_size);
+        let old_side = self.layout.side;
         self.layout = Layout::new(
             &self.ws,
             w as f32 / scale,
@@ -482,6 +493,10 @@ impl App {
             scale,
             self.canvas.font_width,
         );
+        // A shared background can move under a pane whose own bounds stay fixed.
+        if self.wallpaper.is_some() && old_side != self.layout.side {
+            self.clear_pane_images();
+        }
         // ConPTY can still be sending an old viewport repaint when a drag
         // shrinks the grid again. Update the layout immediately, but reflow
         // the live sessions only on a brief pause or on release.
@@ -671,6 +686,7 @@ impl App {
         let (w, h, dpi) = self.pixels;
         let mut canvas = Canvas::for_print(dc, w, h, dpi)?;
         canvas.set_font(self.ws.settings.font, self.ws.settings.font_size);
+        canvas.set_wallpaper(self.wallpaper.as_ref())?;
         let p = self.display_palette();
         canvas.begin(p.bg);
         view::render(self, &canvas, p);
@@ -691,7 +707,7 @@ impl App {
             if let Ok(canvas) =
                 Canvas::new(self.hwnd, self.pixels, self.ws.settings.software_rendering)
             {
-                self.canvas = canvas;
+                self.restore_canvas(canvas);
                 self.relayout();
                 self.invalidate();
             }
@@ -803,6 +819,10 @@ impl App {
 
     pub fn picked(&mut self, kind: Pick, path: PathBuf) {
         match kind {
+            Pick::Wallpaper => {
+                self.load_wallpaper(path);
+                return;
+            }
             Pick::DefaultFolder => self.ws.settings.directory = path.to_string_lossy().into_owned(),
             Pick::TabFolder(group) => self.new_tab(
                 group,
@@ -1267,6 +1287,14 @@ impl App {
                 return;
             }
             A::Font(font) => self.ws.settings.font = font,
+            A::WallpaperOpacity(delta) => {
+                self.change_wallpaper_opacity(delta);
+                return;
+            }
+            A::ClearWallpaper => {
+                self.clear_wallpaper();
+                return;
+            }
             A::SoftwareRendering(software) => {
                 if software == self.ws.settings.software_rendering || Canvas::software_forced() {
                     return;
@@ -1277,6 +1305,10 @@ impl App {
                     return;
                 };
                 canvas.set_font(self.ws.settings.font, self.ws.settings.font_size);
+                if canvas.set_wallpaper(self.wallpaper.as_ref()).is_err() {
+                    self.toast("无法加载背景图片，已保留原绘制方式");
+                    return;
+                }
                 self.canvas = canvas;
                 self.ws.settings.software_rendering = software;
                 self.schedule_save();

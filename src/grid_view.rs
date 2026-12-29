@@ -202,7 +202,10 @@ fn draw_cells(
     let mut caret = None;
     let mut painted = 0;
     c.clip(area);
-    if background != p.bg {
+    // An application-owned screen or OSC 11 background is always opaque.
+    let wallpaper =
+        c.has_wallpaper() && !f.alternate && f.colors[NamedColor::Background as usize].is_none();
+    if !wallpaper && (background != p.bg || c.has_wallpaper()) {
         c.fill(area, background);
     }
     for (row, line) in f
@@ -257,7 +260,12 @@ fn draw_cells(
             if hot && !selected {
                 fg = p.accent_on(bg);
             }
+            // Explicit fills may have exactly the same RGB as the default paper.
+            let opaque = wallpaper
+                && (item.bg != Ansi::Named(NamedColor::Background)
+                    || flags.contains(Flags::INVERSE));
             if batch
+                && !opaque
                 && bg == background
                 && item.c.is_ascii_graphic()
                 && flags.is_empty()
@@ -276,7 +284,7 @@ fn draw_cells(
                     Pair { fg, bg } = colors.block(bg);
                 }
             }
-            if bg != background {
+            if bg != background || opaque {
                 c.fill(r, bg);
             }
             if !flags.contains(Flags::HIDDEN) {

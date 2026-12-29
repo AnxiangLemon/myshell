@@ -183,6 +183,9 @@ fn pick(hwnd: HWND) {
         with_app(|app| match result {
             Ok(Some(path)) => app.picked(kind, path),
             Ok(None) => {}
+            Err(e) if kind == platform::Pick::Wallpaper => {
+                app.toast(format!("无法选择背景图片 · {e}"))
+            }
             Err(e) => app.toast(format!("无法打开选择器 · {e}")),
         });
     }

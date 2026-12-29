@@ -1,13 +1,14 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{E_INVALIDARG, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    SIGDN_FILESYSPATH,
+    FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog,
+    IFileOpenDialog, SIGDN_FILESYSPATH,
 };
 use windows::core::w;
 use windows_sys::Win32::Foundation::{GlobalFree, POINT};
@@ -172,6 +173,15 @@ pub fn position_ime(hwnd: isize, caret: Pt, scale: f32, line_height: f32) {
 pub enum Pick {
     DefaultFolder,
     TabFolder(crate::workspace::Id),
+    Wallpaper,
+}
+
+fn wallpaper_extension(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["png", "jpg", "jpeg", "bmp"]
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+    })
 }
 
 pub fn choose(hwnd: isize, kind: Pick) -> windows::core::Result<Option<PathBuf>> {
@@ -180,12 +190,20 @@ pub fn choose(hwnd: isize, kind: Pick) -> windows::core::Result<Option<PathBuf>>
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        dialog.SetOptions(
-            dialog.GetOptions()? | FOS_DONTADDTORECENT | FOS_FORCEFILESYSTEM | FOS_PICKFOLDERS,
-        )?;
+        let options = dialog.GetOptions()? | FOS_DONTADDTORECENT | FOS_FORCEFILESYSTEM;
+        if kind == Pick::Wallpaper {
+            dialog.SetOptions(options | FOS_FILEMUSTEXIST)?;
+            dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+                pszName: w!("图片文件（PNG、JPEG、BMP）"),
+                pszSpec: w!("*.png;*.jpg;*.jpeg;*.bmp"),
+            }])?;
+        } else {
+            dialog.SetOptions(options | FOS_PICKFOLDERS)?;
+        }
         dialog.SetTitle(match kind {
             Pick::DefaultFolder => w!("新建终端的默认目录"),
             Pick::TabFolder(_) => w!("在目录中打开终端"),
+            Pick::Wallpaper => w!("选择终端背景图片"),
         })?;
         if let Err(error) = dialog.Show(Some(HWND(hwnd as _))) {
             if error.code().0 as u32 == 0x800704c7 {
@@ -196,7 +214,15 @@ pub fn choose(hwnd: isize, kind: Pick) -> windows::core::Result<Option<PathBuf>>
         let path = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
         let result = OsString::from_wide(path.as_wide());
         CoTaskMemFree(Some(path.as_ptr().cast()));
-        Ok(Some(result.into()))
+        let result = PathBuf::from(result);
+        // A typed filename can bypass the file dialog's display filter.
+        if kind == Pick::Wallpaper && !wallpaper_extension(&result) {
+            return Err(windows::core::Error::new(
+                E_INVALIDARG,
+                "请选择 PNG、JPEG 或 BMP 图片",
+            ));
+        }
+        Ok(Some(result))
     }
 }
 

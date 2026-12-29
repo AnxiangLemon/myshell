@@ -2,15 +2,24 @@
 
 ## 选一套日常配色
 
-| 场景 | 可以从这些主题开始 |
-| --- | --- |
-| 暖色深底 | Ayu Dark、Gruvbox Dark、琥珀 |
-| 冷色深底 | Tokyo Night、GitHub Dark、深海、石墨 |
-| 柔和深底 | Catppuccin Mocha、Everforest Dark、Dracula、松石、鸢尾、蔷薇 |
-| 浅色纸面 | 亚麻、Everforest Light、Gruvbox Light、Ayu Light |
-| 冷白或中性浅底 | GitHub Light、Catppuccin Latte、Tokyo Day、晴空 |
+| 深色 | 浅色 | 配色特点 |
+| --- | --- | --- |
+| Ayu Dark（默认） | Ayu Light | 琥珀色强调，天蓝色目录与青绿色提示 |
+| GitHub Dark | GitHub Light | 中性底色，红绿差异和蓝色链接清晰 |
+| Catppuccin Mocha | Catppuccin Latte | 薰衣草紫界面，粉色与薄荷色点缀 |
+| Tokyo Night | Tokyo Day | 靛蓝夜色与蓝灰纸面，搭配暖黄和青蓝 |
 
-左下角主题菜单用于快速切换。进「设置 → 外观」可以分别指定深浅两套主题，再开启「跟随系统」。例如先选浅色的亚麻，再选深色的 Ayu Dark，最后点「跟随系统」。切换跟随模式只读取 Windows 应用的明暗设置。侧栏图标、选中行和提示文字有自己的可读性处理，终端的颜色可以单独调整。
+左下角主题菜单用于快速切换。在「设置 → 外观」分别指定深浅两套主题，再开启「跟随系统」，即可随 Windows 应用模式切换，例如白天用 GitHub Light，晚上用 Ayu Dark。
+
+升级后，正在使用的旧预设仍会出现在相应分组的末尾。改选新预设后，旧预设会从这个分组隐藏，原有自定义颜色仍保存在工作区中。
+
+## 选择背景图片
+
+在「设置 → 外观 → 背景图片」点「选择图片」，可使用本地 PNG、JPEG 或 BMP。右上方的终端示例会预览效果。用旁边的减号和加号调整图片不透明度，每次变化 5 个百分点，范围 5%～30%，默认 10%。图片细节影响文字辨认时，可以降低不透明度，或点「移除」恢复纯色。
+
+图片在各分屏下方居中铺满终端区域，按比例裁剪。JPEG 照片会按 EXIF 方向显示。程序指定的单元格底色、通过 OSC 11 设置的背景和备用屏幕会遮住图片。对比度计算以主题底色为准，不会逐像素分析背景图片。
+
+工作区只记录本地文件路径和不透明度。图片移走或重命名后，重新打开工作区会使用纯色背景，可在外观页重新选择。更换图片失败会保留当前背景。文件上限为 32 MiB，宽高各不超过 16,384 像素，总像素不超过 6,400 万。加载时会把长边缩至最多 2,048 像素，原文件不变。
 
 ## 为什么有些目录自带底色
 
@@ -29,7 +38,7 @@
 
 ### 对比度怎么选
 
-- **智能**会尝试让一般文字达到 4.5∶1。普通屏幕里，如果基础 ANSI 色之间冲突，会先减淡彩色底纹，再按需调整文字亮度。比如亚麻主题的 `34;42` 显示为 `#235FA0` 和 `#D5E0D8`，对比度约为 4.81∶1。
+- **智能**会尝试让一般文字达到 4.5∶1。普通屏幕里，如果基础 ANSI 色之间冲突，会先减淡彩色底纹，再按需调整文字亮度。比如 GitHub Dark 的 `34;42` 显示为 `#58A6FF` 和 `#1A341E`，对比度约为 5.35∶1。
 - **增强**的目标是 7∶1。中灰色背景等情况下，黑色和白色文字都可能达不到该值，程序选择对比度更高的一端。
 - **原色**保留程序及当前色板指定的文字和背景，适合检查精确配色。文本选区、光标和应用控件仍独立处理。
 
@@ -53,4 +62,5 @@ $PSStyle.FileInfo.Directory.Replace([string][char]27, 'ESC')
 
 - [Starship 的提示符预设](https://github.com/starship/starship/blob/main/docs/presets/README.md)展示了目录、分支和状态的颜色组合。[Linear 的界面更新](https://linear.app/now/behind-the-latest-design-refresh)是弱化侧栏、减少工具栏干扰的参考。
 - 文字校正参考 [VS Code 终端外观](https://code.visualstudio.com/docs/terminal/appearance)、[Ghostty minimum-contrast](https://ghostty.org/docs/config/reference#minimum-contrast) 和 [Windows Terminal 配置](https://learn.microsoft.com/en-us/windows/terminal/customize-settings/profile-appearance)。这里对低对比度 ANSI 底纹的处理是 myshell 自己的实现。
-- [Ayu](https://github.com/ayu-theme/ayu-colors)、[Catppuccin](https://github.com/catppuccin/windows-terminal)、[GitHub Primer](https://github.com/primer/primitives)、[Tokyo Night](https://github.com/folke/tokyonight.nvim)、[Everforest](https://github.com/sainnhe/everforest)、[Gruvbox](https://github.com/morhetz/gruvbox) 和 [Dracula](https://github.com/dracula/terminal-app) 提供色彩参考。预设针对本应用的深浅界面和 ANSI 输出单独调整，具体值见 [presets.rs](src/theme/presets.rs)。
+- 常用预设参考 [Ayu](https://github.com/ayu-theme/ayu-colors/tree/master/themes)、[GitHub Primer](https://github.com/primer/primitives)、[Catppuccin for Windows Terminal](https://github.com/catppuccin/windows-terminal) 和 [Tokyo Night](https://github.com/folke/tokyonight.nvim/tree/main/extras/windows_terminal)。为适配浅色背景、注释和块图形，调整了部分彩色文字、亮黑与白色槽位。具体值见 [presets.rs](src/theme/presets.rs)。
+- 兼容预设还参考了 [Everforest](https://github.com/sainnhe/everforest)、[Gruvbox](https://github.com/morhetz/gruvbox) 和 [Dracula](https://github.com/dracula/terminal-app)。

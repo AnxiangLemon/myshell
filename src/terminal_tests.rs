@@ -676,7 +676,7 @@ fn vt_palette_queries_see_runtime_overrides_resets_and_live_theme_changes() {
     assert_eq!(read(), "\x1b]11;rgb:1010/1414/1c1c\x07");
     grid.advance(b"\x1b]4;4;?\x07\x1b]104;4\x07\x1b]4;4;?\x07");
     assert_eq!(read(), "\x1b]4;4;rgb:3333/6666/9999\x07");
-    assert_eq!(read(), "\x1b]4;4;rgb:6767/b8b8/f8f8\x07");
+    assert_eq!(read(), "\x1b]4;4;rgb:5959/c2c2/ffff\x07");
     assert!(rx.try_recv().is_err());
 }
 

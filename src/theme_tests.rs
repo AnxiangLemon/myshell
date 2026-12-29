@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn picker_lists_four_families_and_only_the_selected_legacy_theme() {
+    use Theme::*;
+    for &selected in Theme::ALL {
+        let mut expected = if selected.light() {
+            vec![AyuLight, GitHubLight, Latte, TokyoDay]
+        } else {
+            vec![Ayu, GitHub, Catppuccin, Tokyo]
+        };
+        if !expected.contains(&selected) {
+            expected.push(selected);
+        }
+        assert_eq!(selected.choices().collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
+fn saved_legacy_themes_keep_independent_colors_after_replacement() {
+    let mut a: Appearance = serde_json::from_value(serde_json::json!({
+        "theme": "Pine",
+        "alternate_theme": "Linen",
+        "follow_system": true,
+        "colors": {
+            "Pine": { "accent": 0x114466 },
+            "Linen": { "accent": 0x225577 },
+            "Sky": { "accent": 0x336688 },
+            "GitHub": { "accent": 0x447799 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(a.current(false), Theme::Pine);
+    assert_eq!(a.current(true), Theme::Linen);
+    assert_eq!(a.for_light(false).choices().last(), Some(Theme::Pine));
+    assert_eq!(a.for_light(true).choices().last(), Some(Theme::Linen));
+    assert!(!a.for_light(true).choices().any(|t| t == Theme::Sky));
+    a.choose(Theme::GitHub);
+    assert_eq!(a.for_light(false).choices().count(), 4);
+    assert_eq!(a.current(true), Theme::Linen);
+    a.choose(Theme::AyuLight);
+
+    let saved: Appearance = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+    assert_eq!(saved.current(false), Theme::GitHub);
+    assert_eq!(saved.current(true), Theme::AyuLight);
+    assert_eq!(saved.for_light(true).choices().count(), 4);
+    assert_eq!(saved.palette(Theme::Pine).accent, 0x114466);
+    assert_eq!(saved.palette(Theme::Linen).accent, 0x225577);
+    assert_eq!(saved.palette(Theme::Sky).accent, 0x336688);
+    assert_eq!(saved.palette(Theme::GitHub).accent, 0x447799);
+}
+
+#[test]
+fn featured_ansi_text_is_readable_without_contrast_correction() {
+    for theme in Theme::Ayu.choices().chain(Theme::AyuLight.choices()) {
+        let p = theme.palette();
+        for slot in (1..=6).chain(8..=14) {
+            let ratio = contrast(p.ansi[slot], p.paper);
+            assert!(ratio >= 4.5, "{theme:?} ANSI {slot}: {ratio:.2}");
+        }
+    }
+}
+
+#[test]
 fn text_and_shell_labels_stay_legible_across_themes() {
     for theme in Theme::ALL {
         let p = theme.palette();

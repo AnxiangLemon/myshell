@@ -344,18 +344,19 @@ def verify(exe, data):
         child.drag(divider, 210, divider + 60, 210)
         child.click(40, 608)  # settings
         child.click(290, 150)  # light
-        child.click(600, 268)  # choose the last light theme, Linen
+        child.click(600, 240)  # choose the last light theme, Tokyo Day
         child.key(0x23)  # End
         child.key(13)
         child.click(400, 150)  # dark
-        child.click(600, 268)
+        child.click(600, 240)
         child.key(0x24)  # Home
+        child.key(0x28)  # GitHub Dark
         child.key(0x28)  # Catppuccin Mocha
         child.key(13)
-        child.click(495, 370)  # preset-specific accent
+        child.click(495, 320)  # preset-specific accent
         child.enter("#9BA6FF")
-        child.click(768, 427)  # stronger contrast
-        child.click(810, 501)  # font size +
+        child.click(768, 378)  # stronger contrast
+        child.click(810, 442)  # font size +
         child.click(348, 53)  # ANSI palette
         child.click(558, 184)  # normal blue, SGR 34 / 44
         child.enter("#7BA4FE")
@@ -381,7 +382,7 @@ def verify(exe, data):
         tab = saved["groups"][0]["tabs"][0]
         settings = saved["settings"]
         assert tab["name"] == "工具" and settings["theme"] == "Catppuccin"
-        assert settings["alternate_theme"] == "Linen"
+        assert settings["alternate_theme"] == "TokyoDay"
         assert settings["font_size"] == 16
         assert settings["follow_system"] is True
         assert settings["history_lines"] == 1000 and settings["background_mib"] == 64
